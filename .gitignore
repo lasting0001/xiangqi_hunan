@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# WorkBuddy 本地目录
+.workbuddy/
+
+# 第三方引擎二进制 / NNUE 权重：不随仓库分发，自行放进 引擎/Duffish3/
+引擎/Duffish3/
+*.exe
+*.nnue

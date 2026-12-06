@@ -1,0 +1,25 @@
+{
+  "games_total": 37477,
+  "games_train": 36685,
+  "games_holdout": 792,
+  "bucket_games": {
+    "t3": 264,
+    "t2": 264,
+    "t1": 264
+  },
+  "bucket_games_all": {
+    "t3": 16337,
+    "t2": 15300,
+    "t1": 5840
+  },
+  "positions": {
+    "t3": 10032,
+    "t2": 10032,
+    "t1": 10032
+  },
+  "positions_total": 30096,
+  "book_states": 61860,
+  "seed": 20261204,
+  "ply_min": 3,
+  "ply_max": 40
+}
