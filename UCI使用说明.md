@@ -14,17 +14,34 @@
 
 ## 1. 启动
 
-### 方式一：bat（推荐）
+### 方式一：exe（推荐，GUI 只认可执行文件就用这个）
 
-本机没有 C 编译器和 PyInstaller（pip 源也不通），**打不出 .exe**。用 `hunan_uci.bat`：
+已经把整个引擎打包成 Windows 可执行文件，**不需要装 Python**，也不依赖项目目录：
+
+| 产物 | 说明 |
+|---|---|
+| `dist\HunanSampler.exe` | **单文件，约 14 MB**。拷到任何地方都能直接加载，首选 |
+| `dist\HunanSampler\HunanSampler.exe` | 目录版，启动快一倍（0.6 s），但必须连同同级的 `_internal\` 一起拷走 |
+
+exe 里已经内置了 `data/book.pkl`、`data/params.json`、`Duffish3_bmi2.exe` 与 NNUE，
+所以**不需要**再把引擎和先验表放在旁边。
+
+想换引擎、换先验表又不想重新打包时，把 `ENGINE` 换成你自己的一套放进 exe 同级即可，
+查找顺序是：环境变量 → exe 同级目录 → 打包内置 → 源码仓库目录。
 
 ```
-D:\Files\Work\AISpace2\xiangqi_hunan\hunan_uci.bat
+<exe 同级>\data\params.json            # 覆盖先验表与拟合参数
+<exe 同级>\引擎\Duffish3\*.exe + *.nnue  # 覆盖内部引擎
 ```
 
-bat 会自动找 `python`、`py -3`，再退到硬编码路径，然后 `cd` 到项目根目录跑 `python -m xq.uci_engine`。
+环境变量：`XIANGQI_DATA_DIR`、`XIANGQI_ENGINE_DIR`、`XIANGQI_ENGINE_EXE`。
 
-### 方式二：GUI 里填命令 + 参数
+### 方式二：bat（开发用）
+
+`hunan_uci.bat` 会自动找 `python`、`py -3`，再退到硬编码路径，然后 `cd` 到项目根目录跑
+`python -m xq.uci_engine`。GUI 的文件对话框如果过滤掉了 `.bat`，就用 exe，或者用方式三。
+
+### 方式三：GUI 里填命令 + 参数
 
 有些 GUI（兵河五四、Arena）允许填完整命令行和工作目录，那就绕开 bat：
 
@@ -34,16 +51,31 @@ bat 会自动找 `python`、`py -3`，再退到硬编码路径，然后 `cd` 到
 | 参数 | `-m xq.uci_engine` |
 | 工作目录 | `D:\Files\Work\AISpace2\xiangqi_hunan` |
 
-### 方式三：命令行自测
+### 方式四：命令行自测
 
 ```bash
 cd /d/Files/Work/AISpace2/xiangqi_hunan
-printf 'ucci\nisready\nposition startpos\ngo depth 6\nquit\n' | python -m xq.uci_engine
+printf 'ucci\nisready\nposition startpos\ngo depth 6\nquit\n' | dist/HunanSampler.exe
 ```
 
 正常输出应包含 `ucciok` / `readyok` / `bestmove xxxx`。调试信息全部走 stderr，不会污染协议流。
 
-**启动耗时 0.36 秒**（含 NNUE 加载），GUI 首次加载会稍等一下。
+**启动耗时（v1.2 起）**：
+
+| 阶段 | 单文件版 | 目录版 |
+|---|---|---|
+| 进程起到 `ucciok`（握手） | 约 0.37 s | 约 0.09 s |
+| 到 `readyok`（先验表 + 引擎 + NNUE 就绪） | 约 0.6 s | 约 0.45 s |
+
+v1.2 起把「载先验表 / 拉引擎 / 加载 NNUE」全部挪到后台线程，**握手不再等初始化**，
+所以 GUI 的加载超时基本不会再踩到；`isready` 最多为初始化等 1.5 s，超时也会先回 `readyok`。
+
+自检与日志见 **§9**：
+
+```bash
+dist\HunanSampler.exe --diag     # 打印各阶段耗时
+dist\HunanSampler.exe --version  # 版本号
+```
 
 ---
 
@@ -113,21 +145,21 @@ Level 3 · Temperature 10 · Depth 12
 
 ### 兵河五四
 1. `引擎` → `引擎管理` → `添加`
-2. 文件选 `hunan_uci.bat`
+2. 文件选 `dist\HunanSampler.exe`
 3. 协议选 **UCI**（也可 UCCI，两者都认）
-4. 确定后引擎列表出现 `Hunan Sampler`，参数在 `引擎参数` 里调
+4. 确定后引擎列表出现 `Hunan Sampler 1.2`，参数在 `引擎参数` 里调
 
 ### 象棋巫师（XQWizard）
-象棋巫师走 **UCCI**。`对弈` → `引擎设置` → 浏览到 `hunan_uci.bat`，协议选 UCCI。
-若文件对话框过滤掉了 `.bat`，改用"方式二"填 `python.exe -m xq.uci_engine`，工作目录设成项目根。
+象棋巫师走 **UCCI**。`对弈` → `引擎设置` → 浏览到 `dist\HunanSampler.exe`，协议选 UCCI。
+现在给的是 `.exe`，文件对话框不会再把它过滤掉。
 
 ### Arena
-`Engine` → `Install New Engine…` → 文件框里直接输入完整路径（Arena 允许手输）→ 协议点 **UCI** → `OK`。
+`Engine` → `Install New Engine…` → 选 `dist\HunanSampler.exe` → 协议点 **UCI** → `OK`。
 
 ### 弈天 / 其他 UCCI 平台
-按 UCCI 引擎注册，命令行同上。注意弈天客户端对引擎可执行文件扩展名可能有限制，受限时用"方式二"的 `python.exe` + 参数形式。
+按 UCCI 引擎注册，直接指向 `HunanSampler.exe`。
 
-> `.bat` 被文件对话框挡住是常见问题。绕过办法有两种：把 GUI 指向 `python.exe` 并加参数；或者你自己装个 MinGW / PyInstaller 把它包成 `.exe`（本机 pip 源不通，这一步我没法代做）。
+> 以前 `.bat` 被文件对话框挡住的坑，换成 exe 后不存在了。
 
 ---
 
@@ -135,7 +167,9 @@ Level 3 · Temperature 10 · Depth 12
 
 | 项目 | 实测 |
 |---|---|
-| 启动（含 NNUE） | 0.36 s |
+| 握手（进程起→`ucciok`，单文件） | 0.37 s |
+| 握手（进程起→`ucciok`，目录版） | 0.09 s |
+| 就绪（单文件 / 目录版 / 源码） | 0.6 s / 0.45 s / 0.42 s |
 | 单步 depth 6 / MultiPV 8 | 15 ms |
 | 单步 depth 8 / MultiPV 8 | 92 ms |
 | 单步 depth 10 / MultiPV 8 | 358 ms |
@@ -150,9 +184,11 @@ Level 3 · Temperature 10 · Depth 12
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| 加载后立刻退出 | 找不到 python | 命令行跑一次 bat，看它的提示；把 python 目录加进 PATH |
-| 有 `uciok` 但 `go` 后无 `bestmove` | 引擎或 NNUE 缺失 | 确认 `引擎/Duffish3/Duffish3_bmi2.exe` 和 `xiangqi-agg20260512.nnue` 都在 |
-| 第一步就报 `bestmove 0000` | 无合法着（已被将死） | 正常行为 |
+| 加载后立刻退出 | 用了目录版却只拷了 `HunanSampler.exe`，缺 `_internal` | 整个 `dist\HunanSampler\` 一起拷，或改用单文件版 |
+| GUI 提示「引擎未在预期时间内响应」 | 加载超时 / 命令没回 / 单步太慢 | 见 **§9**：先看 `HunanSampler.log`，再跑 `--diag`，必要时换目录版 |
+| 加了引擎却不出现 | 杀软把单文件 exe 的自解压行为判成可疑 | 加白名单，或改用目录版 |
+| 有 `uciok` 但 `go` 后无 `bestmove` | 内置引擎被拦或 NNUE 缺失 | 看 stderr 的"引擎 …"路径；也可用同级 `引擎/Duffish3/` 覆盖 |
+| 第一步就报 `bestmove 0000` | 无合法着（已被将死/困毙）或 FEN 送错 | 正常行为；FEN 错了看 stderr 的解析告警 |
 | 棋走得明显很怪 | `Temperature` 太高 | 降到 50 或 25 |
 | 每步太慢 | `Depth` 太高 | 降到 6 |
 | 参数改了没生效 | 部分 GUI 需要重启引擎 | `ucinewgame` 或重新加载 |
@@ -167,7 +203,121 @@ Level 3 · Temperature 10 · Depth 12
 
 1. **`Level` 几乎没有棋力区分度**（见 §2），别当强度旋钮用。
 2. **Temperature > 200 属于外推**：拟合目标是人着法的平均可预测性 38%，往高调只是加噪声，没有数据支撑"业4 就是这个噪声水平"。
-3. **不支持 ponder**，后台思考不可用，长考类 GUI 会略吃亏。
+3. **没有真正的后台思考**：`go ponder` / `ponderhit` 有应答、不会卡死 GUI，但 `bestmove` 后面不会带 `ponder xxx`，所以 GUI 会关掉自己的后台思考，长考类对局略吃亏。
 4. **候选集限定在引擎 MultiPV 前 N**，人类着法落在其外的约 6%，这部分必然失手。
 5. **没有 60 回合自然限着**，靠"重复 3 次 + 300 手"终止，长将/长捉的判罚依赖 GUI 侧。
-6. 项目路径含中文（`引擎/`）已验证可用，但换机器时若 NNUE 路径变动，需同步改 `xq/uci.py` 顶部的 `ENGINE_EXE` / `ENGINE_CWD`。
+6. **打包后路径自动解析**：exe 同级 → 打包内置 → 源码仓库，中文目录已实测可用；只有想指向别处的引擎/先验表时才需要设置 `XIANGQI_ENGINE_DIR` / `XIANGQI_DATA_DIR`。
+
+---
+
+## 8. 打包与自测
+
+改完代码要重新出 exe：
+
+```bash
+python tools/build_exe.py            # 单文件 + 目录版都打
+python tools/build_exe.py --onefile  # 只打单文件
+python tools/build_exe.py --onedir   # 只打目录版
+```
+
+打包脚本做的事：PyInstaller 单文件/目录模式 + 把 `data/book.pkl`、`data/params.json`、
+`引擎/Duffish3/*.exe`、`*.nnue` 一起塞进包内（包内目录名统一为 `data/`、`engine/`，避开中文路径）。
+
+跑完整协议测试（35 项，含握手、走子合法性、infinite/stop、ponder、将死回 0000、
+80 手连下、垃圾命令容错、协议纯净度、无残留进程、中文路径、无 Python 依赖等）：
+
+```bash
+python tools/test_engine.py                                  # 测单文件 exe
+python tools/test_engine.py --exe dist/HunanSampler/HunanSampler.exe
+python tools/test_engine.py --python                         # 测源码模式
+```
+
+最近一次结果：单文件 **40/40**、目录版 **40/40**、源码 **38/38**。
+
+---
+
+## 9. GUI 报「引擎未在预期时间内响应」怎么查
+
+这个提示只说明「GUI 在某条命令上等超时了」，得先确定是哪一条。三条线索：**日志 → 自检 → 换目录版**。
+
+### 9.1 日志（默认就开，不用配置）
+
+每次启动都会追加写日志，落点按顺序取第一个可写的：
+
+1. 环境变量 `HUNAN_LOG` 指定的文件或目录（`HUNAN_LOG=off` 关闭）
+2. exe 同级的 `HunanSampler.log`
+3. `%TEMP%\HunanSampler.log`
+
+启动时 stderr 第一行会打出实际路径，形如 `[hunan] v1.2 日志: D:\...\HunanSampler.log`。
+
+每行格式：`[时:分:秒.毫秒 +从进程内起算的ms] 内容`，其中 `>>` 是 GUI 发来的命令、`<<` 是引擎回的行、`!!` 是诊断。片段：
+
+```
+[18:46:01.771 +      14ms] ==========================================================================
+[18:46:01.771 +      14ms] session pid=19888 argv=['...\HunanSampler.exe']
+[18:46:01.771 +      14ms] frozen=True app_dir=D:\...\dist\HunanSampler
+[18:46:01.771 +      14ms] data=D:\...\_internal\data
+[18:46:01.771 +      14ms] engine=D:\...\_internal\engine\Duffish3_bmi2.exe
+[18:46:01.774 +      17ms] >> ucci
+[18:46:01.774 +      17ms] << ucciok
+[18:46:01.774 +      17ms] 握手 ucci 回复于 17ms（阈值 500ms）
+[18:46:01.775 +      17ms] >> isready
+[18:46:01.795 +      38ms] init 先验表 20ms（61860 局面）
+[18:46:02.192 +     435ms] 引擎就绪 397ms
+[18:46:02.192 +     435ms] init 完成 total=418ms
+[18:46:02.193 +     435ms] << readyok
+[18:46:02.193 +     435ms] isready 因初始化等待 418ms
+[18:46:03.104 +    1347ms] >> go depth 8
+[18:46:03.302 +    1545ms] << bestmove h2e2
+[18:46:03.302 +    1545ms] bestmove h2e2 用时 198ms depth=8
+```
+
+按现象对号入座：
+
+| 日志里看到 | 说明 | 处理 |
+|---|---|---|
+| 完全没有 `>> ucci`（或只有 session 头） | GUI 没把命令送进来，或进程被拦 | 换目录版；检查杀软；确认 GUI 里填的是 exe 全路径 |
+| 有 `>> ucci` 但没有 `<< ucciok` | 握手超时，进程起了但没跑到应答 | 看 `session`/`init` 行时间；多为自解压被杀软拖住 |
+| `<< ucciok` 正常，`>> isready` 后很久才 `<< readyok` | 初始化慢 | 看 `init 引擎 XXXms`；超过 1.5 s 会先回 readyok |
+| `>> go` 之后很久才有 `<< bestmove` | 单步太慢 | 看「bestmove … 用时 Xms」；把 `Depth` 降到 6 |
+| `>> go` 之后**始终**没有 `<< bestmove` | 搜索线程异常或引擎卡死 | 搜 `搜索异常` / `引擎启动失败` |
+
+> 把整段日志发出来就能定位。日志 2 MB 自动轮转成 `.log.1`，不会无限涨。
+
+### 9.2 一条命令自检
+
+```bash
+dist\HunanSampler.exe --diag
+```
+
+打印数据/引擎路径与各阶段实测耗时（参数、先验表、引擎+NNUE、试搜索）。参考值：
+
+```
+参数          1 ms
+先验表       22 ms（61860 局面）
+引擎NNUE    385 ms
+试搜索       25 ms  depth 6 -> h2e2
+合计        407 ms（单文件版还要加进程自解包，约 0.6~1.2 s）
+```
+
+`引擎NNUE` 明显偏大（>1 s）说明机器慢或盘慢，此时优先用目录版。
+
+### 9.3 单文件 vs 目录版
+
+单文件版每次启动都要把 14 MB 自解压到 `%TEMP%`，杀软还会再扫一遍；目录版原地加载。实测同一台机器：
+
+| | 握手（进程起→ucciok） |
+|---|---|
+| `dist\HunanSampler.exe`（单文件） | 约 370 ms |
+| `dist\HunanSampler\HunanSampler.exe`（目录版） | 约 90 ms |
+
+**GUI 对加载特别敏感就直接用目录版**，把整个 `HunanSampler\` 文件夹拷过去即可。
+
+### 9.4 v1.2 相对 v1.1 的改动（就是为这个提示做的）
+
+- 握手与初始化解耦：`ucci`/`uci` 立刻回，重活放后台线程（此前要等 NNUE 加载完才回）。
+- `isready` 最多等初始化 1.5 s，超时也先回 `readyok`，不让 GUI 空等到超时。
+- 搜索全部改为可中断的工作线程：深度调高后 GUI 发 `stop` 能立刻生效，不再等整段算完。
+- 新增日志与 `--diag`，见上。
+
+

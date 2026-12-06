@@ -11,12 +11,20 @@ import subprocess
 import threading
 import time
 
+from . import paths as _paths
+
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # 引擎二进制与 NNUE 权重不入库（第三方再分发风险）。默认去找 引擎/Duffish3/，
 # 也可以直接用环境变量指定：XIANGQI_ENGINE_DIR 或 XIANGQI_ENGINE_EXE。
-ENGINE_CWD = os.environ.get("XIANGQI_ENGINE_DIR") or os.path.join(_REPO_ROOT, "引擎", "Duffish3")
-ENGINE_EXE = os.environ.get("XIANGQI_ENGINE_EXE") or os.path.join(ENGINE_CWD, "Duffish3_bmi2.exe")
+# 打包成 exe 后由 xq.paths 解析：exe 同级优先，其次内置 engine/，最后仓库布局。
+_ENGINE_DIR = _paths.engine_dir()
+_ENGINE_EXE = _paths.engine_exe()
+
+ENGINE_CWD = os.environ.get("XIANGQI_ENGINE_DIR") or (
+    str(_ENGINE_DIR) if _ENGINE_DIR else os.path.join(_REPO_ROOT, "引擎", "Duffish3"))
+ENGINE_EXE = os.environ.get("XIANGQI_ENGINE_EXE") or (
+    str(_ENGINE_EXE) if _ENGINE_EXE else os.path.join(ENGINE_CWD, "Duffish3_bmi2.exe"))
 
 
 class EngineError(RuntimeError):
@@ -44,6 +52,12 @@ class Engine:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding="utf-8", errors="replace", bufsize=1,
         )
+        # 兜底：父进程被 GUI 强杀时，子进程跟着 Job 一起结束，不留僵尸
+        try:
+            from .winjob import attach as _attach_job
+            _attach_job(self._proc)
+        except Exception:
+            pass
         self._q = queue.Queue()
         self._reader = threading.Thread(target=self._pump, daemon=True)
         self._reader.start()
@@ -103,14 +117,14 @@ class Engine:
         self._proc.stdin.write(cmd + "\n")
         self._proc.stdin.flush()
 
-    def _readline(self, deadline=None):
+    def _readline(self, deadline=None, poll=1.0):
         deadline = deadline or (time.time() + self.timeout)
         while True:
             remain = deadline - time.time()
             if remain <= 0:
                 raise TimeoutError("engine read timeout")
             try:
-                line = self._q.get(timeout=min(remain, 1.0))
+                line = self._q.get(timeout=min(remain, poll))
             except queue.Empty:
                 continue
             if line is None:
@@ -138,8 +152,12 @@ class Engine:
         self.sync()
 
     # ---------------- 分析 ----------------
-    def analyse(self, fen, depth=6, multipv=6, timeout=None):
-        """返回按引擎排名排序的候选： [{'move','cp','mate','depth'}]"""
+    def analyse(self, fen, depth=6, multipv=6, timeout=None, cancel=None):
+        """返回按引擎排名排序的候选： [{'move','cp','mate','depth'}]
+
+        cancel 给一个 threading.Event：收到 stop 后置位，这里会向引擎发 stop，
+        用当前已有候选尽快收尾，避免 GUI 里"点了停止还要等好几秒"。
+        """
         if timeout:
             self.timeout = timeout
         self._set_multipv(multipv)
@@ -147,8 +165,23 @@ class Engine:
         self._send(f"go depth {depth}")
         deadline = time.time() + self.timeout
         best = {}
+        stopped = False
         while True:
-            line = self._readline(deadline)
+            if cancel is not None and cancel.is_set() and not stopped:
+                stopped = True
+                try:
+                    self._send("stop")
+                except Exception:
+                    pass
+                deadline = time.time() + 5.0
+            try:
+                line = self._readline(deadline, poll=0.02 if cancel is not None else 1.0)
+            except TimeoutError:
+                if stopped:
+                    # 引擎没回 bestmove：重启一条干净管道，防止污染下一次分析
+                    self.restart()
+                    break
+                raise
             if line.startswith("bestmove"):
                 break
             if " score " not in line or " pv " not in line:

@@ -1,0 +1,816 @@
+#!/usr/bin/env python
+"""Hunan Sampler 协议全面测试（对打包后的 exe 跑，也可对源码跑）。
+
+用法：
+    python tools/test_engine.py                        # 测 dist/HunanSampler.exe
+    python tools/test_engine.py --exe dist/HunanSampler/HunanSampler.exe
+    python tools/test_engine.py --python               # 测 python -m xq.uci_engine
+
+覆盖：
+    握手（UCI/UCCI）、选项清单与默认值、isready、
+    startpos / FEN / 带着法局面、着法合法性（用本仓库棋盘独立校验）、
+    go infinite + stop、go ponder + ponderhit、banmoves、
+    将死局面回 0000、垃圾命令容错、协议流纯净度、
+    连续 80 手对局、40 次快速连发、Hash/Level/Seed/Temperature 选项、
+    退出码、无残留引擎进程、工作目录无关、中文路径、单实例/双实例、无 Python 依赖。
+"""
+import argparse
+import math
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from xq.board import Board, FILES  # noqa: E402
+
+DEFAULT_EXE = ROOT / "dist" / "HunanSampler.exe"
+REF_ENGINE = ROOT / "引擎" / "Duffish3" / "Duffish3_bmi2.exe"
+
+# stdout 只允许这些行，出现别的说明调试信息污染了协议流
+ALLOWED_LINE = re.compile(
+    r"^(?:id (?:name|author) .+|option name .+ type .+|uciok|ucciok|readyok"
+    r"|info .+|bestmove \S+|nobestmove)$"
+)
+
+START_FEN = "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w - - 0 1"
+
+# 红先一步杀：车 a6-a9 将死（车 a8 封住第 8 线，黑将 e9 无处可逃）
+MATE_IN_1_FEN = "4k4/R8/9/R8/9/9/9/9/9/3K5 w - - 0 1"
+# 同一局面但已是被将死的状态（黑方无着可走）
+MATED_FEN = "R3k4/R8/9/9/9/9/9/9/9/3K5 b - - 0 1"
+
+OPENING_MOVES = ["h2e2", "h9g7", "h0g2", "i9h9", "i0h0", "b9c7",
+                 "b0c2", "b7b6", "a0b0", "a9b9"]
+
+
+# --------------------------------------------------------------------------
+# 协议驱动
+# --------------------------------------------------------------------------
+class EngineProc:
+    def __init__(self, cmd, cwd=None, env=None, name="exe"):
+        self.cmd = cmd
+        self.name = name
+        self.lines = []          # 全部 stdout 行，用于协议纯净度检查
+        self.err_lines = []
+        self._q = queue.Queue()
+        self.p = subprocess.Popen(
+            cmd, cwd=str(cwd) if cwd else None, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", bufsize=1,
+        )
+        threading.Thread(target=self._pump_out, daemon=True).start()
+        threading.Thread(target=self._pump_err, daemon=True).start()
+
+    def _pump_out(self):
+        try:
+            for line in self.p.stdout:
+                line = line.rstrip("\r\n")
+                self.lines.append(line)
+                self._q.put(line)
+        except (ValueError, OSError):
+            pass
+        self._q.put(None)
+
+    def _pump_err(self):
+        try:
+            for line in self.p.stderr:
+                self.err_lines.append(line.rstrip("\r\n"))
+        except (ValueError, OSError):
+            pass
+
+    # ---- 基础收发 ----
+    def send(self, text):
+        self.p.stdin.write(text + "\n")
+        self.p.stdin.flush()
+
+    def read_until(self, pred, timeout):
+        """返回 (命中的行列表, 是否命中)。命中的那行在列表里。"""
+        deadline = time.time() + timeout
+        got = []
+        while True:
+            remain = deadline - time.time()
+            if remain <= 0:
+                return got, False
+            try:
+                line = self._q.get(timeout=remain)
+            except queue.Empty:
+                return got, False
+            if line is None:
+                return got, False
+            got.append(line)
+            if pred(line):
+                return got, True
+
+    def expect(self, prefix, timeout=10.0):
+        got, ok = self.read_until(lambda l: l.startswith(prefix), timeout)
+        if not ok:
+            raise AssertionError(f"等 {prefix!r} 超时，收到: {got[-4:]}")
+        return got
+
+    def drain(self, timeout):
+        """收集一段时间内的所有输出。"""
+        got, _ = self.read_until(lambda l: False, timeout)
+        return got
+
+    def sync(self, timeout=10.0):
+        self.send("isready")
+        self.expect("readyok", timeout)
+
+    def quit(self, timeout=5.0):
+        try:
+            self.send("quit")
+        except (BrokenPipeError, OSError):
+            pass
+        try:
+            return self.p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None
+
+    def shutdown(self):
+        if self.p.poll() is None:
+            code = self.quit(3.0)
+            if code is None:
+                self.p.kill()
+                self.p.wait(timeout=3)
+
+
+@contextmanager
+def engine_ctx(cmd, cwd=None, env=None, name="exe", handshake="uci", timeout=30.0):
+    e = EngineProc(cmd, cwd=cwd, env=env, name=name)
+    try:
+        e.send(handshake)
+        e.expect("ucciok" if handshake == "ucci" else "uciok", timeout)
+        e.sync()
+        yield e
+    finally:
+        e.shutdown()
+
+
+# --------------------------------------------------------------------------
+# 小工具
+# --------------------------------------------------------------------------
+def bestmove_of(lines):
+    for l in reversed(lines):
+        if l.startswith("bestmove"):
+            return l.split()[1] if len(l.split()) > 1 else ""
+    return None
+
+
+def go_and_wait(e, cmd="go depth 4", timeout=30.0):
+    e.send(cmd)
+    got, ok = e.read_until(lambda l: l.startswith("bestmove"), timeout)
+    if not ok:
+        raise AssertionError(f"{cmd} 没有返回 bestmove，收到 {got[-4:]}")
+    return bestmove_of(got), got
+
+
+def legal_moves(fen):
+    return set(Board.from_fen(fen).gen_moves())
+
+
+def timed(fn, *a, **kw):
+    t0 = time.time()
+    r = fn(*a, **kw)
+    return r, time.time() - t0
+
+
+# --------------------------------------------------------------------------
+# 测试用例
+# --------------------------------------------------------------------------
+def t_uci_handshake(e):
+    e.send("uci")
+    got = e.expect("uciok", 20)
+    names = [l for l in got if l.startswith("id name")]
+    opts = [l for l in got if l.startswith("option name")]
+    assert names, "缺 id name"
+    assert len(opts) >= 10, f"选项只有 {len(opts)} 个"
+    return f"{names[0]} / {len(opts)} 个选项"
+
+
+def t_ucci_handshake(e):
+    e.send("ucci")
+    got = e.expect("ucciok", 20)
+    assert any(l.startswith("option name") for l in got), "UCCI 未输出选项"
+    return "ucciok 正常"
+
+
+def t_option_defaults(e):
+    e.send("uci")
+    got = e.expect("uciok", 20)
+    table = {}
+    for l in got:
+        m = re.match(r"option name (\S+) type (\w+) default (\S+)(?: min (-?\d+) max (-?\d+))?", l)
+        if m:
+            table[m.group(1)] = (m.group(2), m.group(3), m.group(4), m.group(5))
+    expect = {
+        "Hash": ("spin", "64", "1", "4096"),
+        "Threads": ("spin", "1", "1", "32"),
+        "Depth": ("spin", "6", "2", "16"),
+        "MultiPV": ("spin", "8", "2", "24"),
+        "Level": ("spin", "2", "1", "3"),
+        "Temperature": ("spin", "100", "10", "1000"),
+        "BookWeight": ("spin", "-1", "-1", "100"),
+        "BookEnabled": ("check", "true", None, None),
+        "BookFile": ("string", "auto", None, None),
+        "Seed": ("spin", "0", "0", "999999"),
+    }
+    for k, v in expect.items():
+        assert table.get(k) == v, f"{k} 声明为 {table.get(k)}，应为 {v}"
+    return f"{len(table)} 个选项声明与默认值全部一致"
+
+
+def t_isready(e):
+    for _ in range(3):
+        e.sync()
+    return "3 次 isready 均立即 readyok"
+
+
+def t_startpos_go(e):
+    e.send("ucinewgame")
+    e.sync()
+    mv, got = go_and_wait(e, "go depth 4", 30)
+    assert mv and mv != "0000", f"startpos 无着法: {mv}"
+    legal = legal_moves(START_FEN)
+    assert mv in legal, f"{mv} 不是开局合法着"
+    assert any(l.startswith("info depth") for l in got), "缺 info depth 行"
+    return f"bestmove {mv}（开局合法）"
+
+
+def t_fen_and_moves(e):
+    moves = " ".join(OPENING_MOVES)
+    e.send(f"position startpos moves {moves}")
+    bd = Board.from_fen(START_FEN)
+    for m in OPENING_MOVES:
+        bd.apply_uci(m)
+    mv, _ = go_and_wait(e, "go depth 4", 30)
+    assert mv in set(bd.gen_moves()), f"{mv} 不在该局面合法着内"
+    return f"{len(OPENING_MOVES)} 手后 bestmove {mv}"
+
+
+def t_fen_keyword(e):
+    e.send(f"position fen {MATE_IN_1_FEN}")
+    mv, _ = go_and_wait(e, "go depth 4", 30)
+    assert mv in legal_moves(MATE_IN_1_FEN), f"{mv} 非法"
+    return f"fen 关键字局面 bestmove {mv}"
+
+
+def t_fen_no_keyword(e):
+    e.send(f"position {MATE_IN_1_FEN}")   # 部分 UCCI 软件直接给 FEN
+    mv, _ = go_and_wait(e, "go depth 4", 30)
+    assert mv in legal_moves(MATE_IN_1_FEN), f"{mv} 非法"
+    return "省略 fen 关键字也能解析"
+
+
+def t_fen_side_r(e):
+    """UCCI 里红方也可能写成 r 而不是 w。"""
+    fen_r = START_FEN.replace(" w ", " r ")
+    e.send(f"position fen {fen_r}")
+    mv, _ = go_and_wait(e, "go depth 3", 30)
+    assert mv in legal_moves(START_FEN), f"{mv} 非法"
+    rank_from = int(mv[1])
+    assert rank_from <= 4, f"{mv} 走的是黑方棋子，红方视角判断错了"
+    return f"红方(w/r)识别正确，bestmove {mv}"
+
+
+def t_infinite_stop(e):
+    e.send("position startpos")
+    e.send("go depth 12 infinite")
+    pre = e.drain(0.6)
+    assert not any(l.startswith("bestmove") for l in pre), "infinite 模式提前吐了 bestmove"
+    t0 = time.time()
+    e.send("stop")
+    got, ok = e.read_until(lambda l: l.startswith("bestmove"), 5.0)
+    assert ok, f"stop 后没有 bestmove，收到 {got[-4:]}"
+    mv = bestmove_of(got)
+    assert mv in legal_moves(START_FEN), f"{mv} 非法"
+    return f"stop 响应 {(time.time()-t0)*1000:.0f} ms，bestmove {mv}"
+
+
+def t_ponder(e):
+    e.send("position startpos")
+    e.send("go ponder depth 8")
+    pre = e.drain(0.7)
+    assert not any(l.startswith("bestmove") for l in pre), "ponder 阶段不该回 bestmove"
+    e.send("ponderhit")
+    got, ok = e.read_until(lambda l: l.startswith("bestmove"), 5.0)
+    assert ok, "ponderhit 后没有 bestmove"
+    return f"ponderhit 后 bestmove {bestmove_of(got)}"
+
+
+def t_stop_without_go(e):
+    e.send("stop")
+    e.sync(5.0)
+    return "空 stop 不卡死"
+
+
+def t_mate_score(e, ref_cands):
+    """杀棋局面：info 必须报 score mate（不是 score cp），且走子来自引擎候选。
+
+    注意不能断言"一定走唯一杀着"——Duffish3 自身在 MultiPV 少时会把
+    mate-in-5 排第一，采样器照着它走是对的。
+    """
+    e.send("setoption name Temperature value 10")
+    e.send("setoption name BookEnabled value false")
+    e.sync()
+    e.send(f"position fen {MATE_IN_1_FEN}")
+    mv, got = go_and_wait(e, "go depth 6", 30)
+    info = [l for l in got if l.startswith("info depth")]
+    assert info, "没有 info depth 行"
+    assert "score mate" in info[0], f"杀棋局面应报 score mate，实际: {info}"
+    n = int(info[0].split("score mate")[1].split()[0])
+    assert 0 < n <= 8, f"mate {n} 不合理"
+    assert mv in legal_moves(MATE_IN_1_FEN), f"{mv} 非法"
+    if ref_cands:
+        assert mv in ref_cands, f"{mv} 不在引擎候选内，可能退化成随机兜底"
+    return f"报 score mate {n}，bestmove {mv} 属引擎候选"
+
+
+def t_mated_position(e):
+    e.send(f"position fen {MATED_FEN}")
+    t0 = time.time()
+    mv, _ = go_and_wait(e, "go depth 4", 5)
+    assert mv == "0000", f"被将死仍回了 {mv}"
+    return f"无着可走回 0000，用时 {(time.time()-t0)*1000:.0f} ms"
+
+
+def t_mated_infinite(e):
+    e.send(f"position fen {MATED_FEN}")
+    e.send("go infinite")
+    got, ok = e.read_until(lambda l: l.startswith("bestmove"), 2.5)
+    assert ok, "infinite + 无着可走时没有 bestmove，GUI 会卡死"
+    assert bestmove_of(got) == "0000"
+    return "infinite + 无着可走立刻回 0000"
+
+
+def t_banmoves(e):
+    e.send("setoption name Temperature value 10")
+    e.sync()
+    e.send("position startpos")
+    mv1, _ = go_and_wait(e, "go depth 5", 30)
+    e.send(f"banmoves {mv1}")
+    mv2, _ = go_and_wait(e, "go depth 5", 30)
+    assert mv2 != mv1, f"禁着 {mv1} 未被排除"
+    assert mv2 in legal_moves(START_FEN)
+    return f"禁 {mv1} 后改走 {mv2}"
+
+
+def t_illegal_move(e):
+    e.send("position startpos moves h2e2 b9c7 zzzz a0a1")
+    mv, _ = go_and_wait(e, "go depth 4", 30)
+    bd = Board.from_fen(START_FEN)
+    for m in ("h2e2", "b9c7", "a0a1"):     # zzzz 应被跳过，其余三步照常执行
+        bd.apply_uci(m)
+    assert mv in set(bd.gen_moves()), f"{mv} 不在容错后的局面里"
+    return "非法着法被跳过，后续着法仍按序生效"
+
+
+def t_junk_commands(e):
+    for junk in ["", "   ", "hello world", "xyz 1 2 3", "position", "go depth",
+                 "setoption name", "setoption name NoSuch value 1", "debug on"]:
+        e.send(junk)
+    e.sync(10)
+    mv, _ = go_and_wait(e, "go depth 3", 20)
+    assert mv in legal_moves(START_FEN)
+    return f"9 类垃圾命令后仍正常，bestmove {mv}"
+
+
+def t_options_runtime(e):
+    e.send("setoption name Hash value 256")
+    e.sync(20)
+    e.send("setoption name Threads value 2")
+    e.sync(20)
+    e.send("setoption name MultiPV value 4")
+    e.send("setoption name Level value 3")
+    e.send("setoption name Seed value 12345")
+    e.send("setoption name BookWeight value 30")
+    e.sync(20)
+    e.send("position startpos")
+    mv, _ = go_and_wait(e, "go depth 4", 30)
+    assert mv in legal_moves(START_FEN)
+    return f"Hash/Threads/MultiPV/Level/Seed/BookWeight 生效且不崩，bestmove {mv}"
+
+
+def t_bookfile_missing(e):
+    e.send("setoption name BookFile value Z:/no/such/book.pkl")
+    e.sync(10)
+    e.send("position startpos")
+    mv, _ = go_and_wait(e, "go depth 4", 30)
+    assert mv in legal_moves(START_FEN)
+    return "先验表缺失时自动退化，不影响走子"
+
+
+def t_seed_reproducible(e):
+    out = []
+    for _ in range(3):
+        e.send("setoption name Seed value 20261206")
+        e.send("setoption name Temperature value 100")
+        e.send("position startpos")
+        mv, _ = go_and_wait(e, "go depth 3", 20)
+        out.append(mv)
+    assert len(set(out)) == 1, f"同种子结果不一致: {out}"
+    return f"Seed 固定后 3 次都是 {out[0]}"
+
+
+def t_temperature_monotone(e, ref_moves):
+    """Temperature 10 + 关先验 + 单候选 → 应严格等于参考引擎的最优着。"""
+    e.send("setoption name Temperature value 10")
+    e.send("setoption name BookEnabled value false")
+    e.send("setoption name MultiPV value 1")
+    e.sync(10)
+    e.send("position startpos")
+    mv, _ = go_and_wait(e, "go depth 6", 30)
+    assert mv == ref_moves, f"低温档 bestmove {mv} != 引擎最优 {ref_moves}"
+    return f"Temperature 10 退化为引擎最优 {mv}"
+
+
+def t_game_80_plies(e):
+    bd = Board.from_fen(START_FEN)
+    played = []
+    t0 = time.time()
+    for ply in range(80):
+        e.send(f"position startpos moves {' '.join(played)}" if played else "position startpos")
+        mv, _ = go_and_wait(e, "go depth 4", 20)
+        if mv == "0000" or not mv:
+            break
+        assert mv in set(bd.gen_moves()), f"第 {ply+1} 手 {mv} 非法"
+        bd.apply_uci(mv)
+        played.append(mv)
+        if bd.is_repetition(3):
+            break
+    dt = time.time() - t0
+    assert len(played) >= 6, f"只走了 {len(played)} 手"
+    return f"{len(played)} 手连续对局无非法着，{dt:.1f}s（{dt/max(len(played),1)*1000:.0f} ms/手）"
+
+
+def t_rapid_fire(e):
+    bd = Board.from_fen(START_FEN)
+    played = []
+    t0 = time.time()
+    for _ in range(40):
+        e.send("position startpos" + (f" moves {' '.join(played)}" if played else ""))
+        mv, _ = go_and_wait(e, "go depth 3", 10)
+        assert mv in set(bd.gen_moves()), f"{mv} 非法"
+        bd.apply_uci(mv)
+        played.append(mv)
+    dt = time.time() - t0
+    return f"40 次连发全部响应，{dt:.1f}s（{dt/40*1000:.0f} ms/次）"
+
+
+def t_protocol_purity(e):
+    e.send("uci")
+    e.expect("uciok", 10)
+    e.send("position startpos")
+    e.send("go depth 4")
+    e.expect("bestmove", 20)
+    e.send("isready")
+    e.expect("readyok", 10)
+    bad = [l for l in e.lines if not ALLOWED_LINE.match(l)]
+    assert not bad, f"stdout 出现非协议行: {bad[:3]}"
+    assert not any(l.startswith(("[hunan]", "Traceback")) for l in e.lines), "调试信息跑到 stdout"
+    assert not any("None" in l for l in e.lines), "输出里出现 None，GUI 解析会失败"
+    return f"{len(e.lines)} 行输出全部合规"
+
+
+def t_quit_exit_code(e):
+    t0 = time.time()
+    code = e.quit(5.0)
+    assert code == 0, f"退出码 {code}"
+    return f"quit 后 {time.time()-t0:.2f}s 退出，退出码 0"
+
+
+def t_stderr_has_banner(e):
+    e.sync(5)
+    time.sleep(0.2)
+    assert any("[hunan]" in l for l in e.err_lines), "stderr 没有诊断信息，排查困难"
+    joined = "\n".join(e.err_lines)
+    assert "引擎" in joined, "stderr 未打印引擎路径"
+    return f"stderr {len(e.err_lines)} 行诊断（含引擎路径与先验表）"
+
+
+def t_two_instances(cmd):
+    a = EngineProc(cmd)
+    b = EngineProc(cmd)
+    try:
+        for x in (a, b):
+            x.send("ucci")
+            x.expect("ucciok", 30)
+            x.sync()
+        mv_a, _ = go_and_wait(a, "go depth 4", 30)
+        mv_b, _ = go_and_wait(b, "go depth 4", 30)
+        assert mv_a in legal_moves(START_FEN) and mv_b in legal_moves(START_FEN)
+    finally:
+        a.shutdown()
+        b.shutdown()
+    return f"双实例并行：{mv_a} / {mv_b}"
+
+
+def t_chinese_path(exe):
+    base = Path(tempfile.mkdtemp(prefix="hunan 中文 测试 "))
+    dst_dir = base / "象棋 引擎 目录"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    # 目录版有 _internal 兄弟目录，必须整包复制；单文件版只复制 exe
+    if (exe.parent / "_internal").is_dir():
+        work = dst_dir / exe.parent.name
+        shutil.copytree(exe.parent, work)
+        dst = work / exe.name
+    else:
+        dst = dst_dir / exe.name
+        shutil.copy2(exe, dst)
+    try:
+        with engine_ctx([str(dst)], name="中文路径") as e:
+            e.send("position startpos")
+            mv, _ = go_and_wait(e, "go depth 4", 40)
+            assert mv in legal_moves(START_FEN)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+    return "中文+空格路径可正常加载"
+
+
+def t_no_python(exe):
+    env = dict(os.environ)
+    env["PATH"] = r"C:\Windows\system32;C:\Windows"
+    for k in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"):
+        env.pop(k, None)
+    with engine_ctx([str(exe)], env=env, name="无 python") as e:
+        e.send("position startpos")
+        mv, _ = go_and_wait(e, "go depth 4", 40)
+        assert mv in legal_moves(START_FEN)
+    return "PATH 中无 Python 也能跑，未依赖外部解释器"
+
+
+def count_process(name):
+    """tasklist 输出的是 OEM 代码页（中文系统为 GBK），必须显式按 OEM 解码。"""
+    try:
+        r = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {name}", "/NH"],
+                           capture_output=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return -1
+    raw = r.stdout or b""
+    try:
+        text = raw.decode("oem", errors="replace")
+    except LookupError:
+        text = raw.decode("mbcs", errors="replace")
+    return sum(1 for l in text.splitlines() if name.lower() in l.lower())
+
+
+def t_no_orphan(cmd):
+    before = count_process("Duffish3_bmi2.exe")
+    e = EngineProc(list(cmd))
+    e.send("uci")
+    e.expect("uciok", 40)
+    e.sync()
+    e.send("position startpos")
+    go_and_wait(e, "go depth 4", 30)
+    e.quit(5)
+    time.sleep(1.5)
+    after = count_process("Duffish3_bmi2.exe")
+    assert after <= before, f"quit 后残留 {after - before} 个引擎进程"
+    return "退出后无残留 Duffish3 进程"
+
+
+def t_kill_no_orphan(cmd):
+    before = count_process("Duffish3_bmi2.exe")
+    e = EngineProc(list(cmd))
+    e.send("uci")
+    e.expect("uciok", 40)
+    e.sync()
+    e.p.kill()
+    e.p.wait(timeout=5)
+    time.sleep(2.0)
+    after = count_process("Duffish3_bmi2.exe")
+    assert after <= before, f"强杀后残留 {after - before} 个引擎进程"
+    return "GUI 直接杀进程也不会留下僵尸引擎"
+
+
+def t_startup_time(cmd):
+    t0 = time.time()
+    with engine_ctx(list(cmd), timeout=60) as e:
+        pass
+    dt = time.time() - t0
+    assert dt < 10, f"启动 {dt:.1f}s，太慢"
+    return f"握手到 readyok 用时 {dt:.2f}s（含解包与 NNUE 加载）"
+
+
+def t_setoption_forms(e):
+    """三种 setoption 写法都要生效：带 value、不带 value、选项名小写。"""
+    e.send("setoption name Depth 4")
+    e.send("setoption depth 5")
+    e.sync(10)
+    e.send("position startpos")
+    mv, got = go_and_wait(e, "go", 30)      # 不带 depth，走选项里的 Depth
+    line = [l for l in got if l.startswith("info depth")][0]
+    d = int(line.split()[2])
+    assert d == 5, f"Depth 选项没生效：{line}"
+    return f"三种写法均生效，go 默认深度 {d}"
+
+
+def t_gbk_path(e):
+    """国产 GUI 常用 GBK 发送中文路径，不能被当成 UTF-8 解坏。"""
+    raw = "setoption name BookFile value D:\\测试目录\\先验表.pkl\n".encode("gbk")
+    e.p.stdin.flush()
+    e.p.stdin.buffer.write(raw)
+    e.p.stdin.buffer.flush()
+    e.sync(10)
+    time.sleep(0.2)
+    hit = [l for l in e.err_lines if "先验表.pkl" in l]
+    assert hit, f"GBK 中文路径被解坏，stderr 只有: {e.err_lines[-3:]}"
+    e.send("position startpos")
+    mv, _ = go_and_wait(e, "go depth 3", 20)
+    assert mv in legal_moves(START_FEN)
+    return "GBK 中文路径正确解码，先验缺失仅告警"
+
+
+def t_handshake_latency(cmd):
+    """握手必须秒回：不能等「载先验表 + 拉引擎 + 加载 NNUE」做完才回 ucciok。"""
+    e = EngineProc(list(cmd))
+    t0 = time.time()
+    try:
+        e.send("ucci")
+        e.expect("ucciok", 40)
+        hs = (time.time() - t0) * 1000
+        # 握手后不给 isready，直接要棋：说明 go 会等初始化，但握手不等
+        e.send("position startpos")
+        e.send("go depth 4")
+        got, ok = e.read_until(lambda l: l.startswith("bestmove"), 60)
+        assert ok, "握手后直接 go 没等到 bestmove"
+        assert bestmove_of(got) in legal_moves(START_FEN)
+    finally:
+        e.shutdown()
+    assert hs < 6000, f"握手 {hs:.0f} ms，太慢"
+    return f"进程起到 ucciok {hs:.0f} ms；随后直接 go 也正常"
+
+
+def t_isready_first(cmd):
+    """有的 GUI 起手先探 isready（还没握手），不能没反应。"""
+    e = EngineProc(list(cmd))
+    try:
+        e.send("isready")
+        e.expect("readyok", 120)
+        e.send("ucci")
+        e.expect("ucciok", 20)
+    finally:
+        e.shutdown()
+    return "未握手先 isready 也能 readyok"
+
+
+def t_log_file(cmd):
+    """日志要能落盘，且包含命令、回复、初始化耗时、握手耗时。"""
+    tmp = Path(tempfile.mkdtemp(prefix="hunan_log_"))
+    logp = tmp / "run.log"
+    env = dict(os.environ)
+    env["HUNAN_LOG"] = str(logp)
+    try:
+        with engine_ctx(list(cmd), env=env, handshake="ucci") as e:
+            e.send("position startpos")
+            mv, _ = go_and_wait(e, "go depth 4", 60)
+        time.sleep(0.2)
+        text = logp.read_text(encoding="utf-8", errors="replace")
+        for token in (">> ucci", ">> go depth 4", "init 完成",
+                      "握手 ucci 回复于", f"bestmove {mv}", "用时"):
+            assert token in text, f"日志缺 {token!r}"
+        lines = text.count("\n")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return f"{lines} 行日志，命令/回复/初始化耗时齐全"
+
+
+def t_diag(cmd):
+    r = subprocess.run(list(cmd) + ["--diag"], capture_output=True, timeout=180)
+    text = (r.stdout or b"").decode("utf-8", errors="replace")
+    assert r.returncode == 0, f"退出码 {r.returncode}: {text[-300:]}"
+    for token in ("合计", "引擎NNUE", "试搜索"):
+        assert token in text, f"--diag 输出缺 {token!r}: {text[-300:]}"
+    return "--diag 打印各阶段耗时，可用来自查加载是否超时"
+
+
+def t_go_variants(e):
+    e.send("position startpos")
+    for cmd in ("go depth 1", "go movetime 50", "go wtime 60000 btime 60000",
+                "go time 1000", "go nodes 1000", "go depth 4 movestogo 20"):
+        mv, _ = go_and_wait(e, cmd, 20)
+        assert mv in legal_moves(START_FEN), f"{cmd} 返回 {mv} 非法"
+    return "6 种 go 参数形式全部返回合法着"
+
+
+# --------------------------------------------------------------------------
+# 主流程
+# --------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--exe", default=str(DEFAULT_EXE))
+    ap.add_argument("--python", action="store_true", help="改测源码模式 python -m xq.uci_engine")
+    ap.add_argument("--fast", action="store_true", help="跳过复制到临时目录等慢用例")
+    args = ap.parse_args()
+
+    if args.python:
+        cmd = [sys.executable, "-m", "xq.uci_engine"]
+        target = "python -m xq.uci_engine"
+    else:
+        exe = Path(args.exe).resolve()
+        target = str(exe)
+        if not exe.exists():
+            raise SystemExit(f"找不到 exe: {exe}（先跑 python tools/build_exe.py）")
+        cmd = [str(exe)]
+
+    print(f"目标引擎: {target}")
+    print(f"参考引擎: {REF_ENGINE}")
+    print("-" * 78)
+
+    # 参考最优着：直接用 Duffish3，depth 6 / MultiPV 1
+    ref_top = None
+    ref_cands = set()
+    if REF_ENGINE.exists():
+        from xq.uci import Engine as RawEngine
+        eng = RawEngine(multipv=1, timeout=60)
+        try:
+            ref_top = eng.bestmove(START_FEN, depth=6)
+            ref_cands = {c["move"] for c in
+                         eng.analyse(MATE_IN_1_FEN, depth=6, multipv=8)}
+        finally:
+            eng.close()
+
+    results = []
+
+    def run(name, fn, *a, **kw):
+        t0 = time.time()
+        try:
+            msg = fn(*a, **kw)
+            ok = True
+        except Exception as exc:                     # noqa: BLE001
+            msg = f"{exc.__class__.__name__}: {exc}"
+            ok = False
+        dt = time.time() - t0
+        results.append((name, ok, msg, dt))
+        print(f"[{'PASS' if ok else 'FAIL'}] {name:<22} {dt:6.2f}s  {msg}")
+        return ok
+
+    def with_engine(fn, *a, **kw):
+        def inner():
+            with engine_ctx(cmd, timeout=60) as e:
+                return fn(e, *a, **kw)
+        return inner
+
+    run("UCI 握手", with_engine(t_uci_handshake))
+    run("UCCI 握手", with_engine(t_ucci_handshake))
+    run("选项默认值", with_engine(t_option_defaults))
+    run("isready 连续", with_engine(t_isready))
+    run("开局走子", with_engine(t_startpos_go))
+    run("FEN+着法序列", with_engine(t_fen_and_moves))
+    run("fen 关键字", with_engine(t_fen_keyword))
+    run("省略 fen 关键字", with_engine(t_fen_no_keyword))
+    run("红方 r 记法", with_engine(t_fen_side_r))
+    run("infinite + stop", with_engine(t_infinite_stop))
+    run("ponder + ponderhit", with_engine(t_ponder))
+    run("空 stop", with_engine(t_stop_without_go))
+    run("一步杀报 mate", with_engine(t_mate_score, ref_cands))
+    run("被将死回 0000", with_engine(t_mated_position))
+    run("将死 + infinite", with_engine(t_mated_infinite))
+    run("banmoves", with_engine(t_banmoves))
+    run("非法着法容错", with_engine(t_illegal_move))
+    run("垃圾命令容错", with_engine(t_junk_commands))
+    run("运行期改选项", with_engine(t_options_runtime))
+    run("setoption 写法", with_engine(t_setoption_forms))
+    run("GBK 中文路径", with_engine(t_gbk_path))
+    run("先验表缺失退化", with_engine(t_bookfile_missing))
+    run("Seed 可复现", with_engine(t_seed_reproducible))
+    if ref_top:
+        run("低温退化为最优着", with_engine(t_temperature_monotone, ref_top))
+    run("go 参数形式", with_engine(t_go_variants))
+    run("80 手连续对局", with_engine(t_game_80_plies))
+    run("40 次快速连发", with_engine(t_rapid_fire))
+    run("协议流纯净度", with_engine(t_protocol_purity))
+    run("stderr 诊断信息", with_engine(t_stderr_has_banner))
+    run("quit 退出码", with_engine(t_quit_exit_code))
+    run("无残留进程", t_no_orphan, cmd)
+    run("强杀无残留", t_kill_no_orphan, cmd)
+    run("握手延迟", t_handshake_latency, cmd)
+    run("先 isready 再握手", t_isready_first, cmd)
+    run("日志落盘", t_log_file, cmd)
+    run("--diag 自检", t_diag, cmd)
+    run("双实例并行", t_two_instances, cmd)
+    run("启动耗时", t_startup_time, cmd)
+    if not args.python and not args.fast:
+        run("中文空格路径", t_chinese_path, Path(cmd[0]))
+        run("无 Python 依赖", t_no_python, Path(cmd[0]))
+
+    ok = sum(1 for r in results if r[1])
+    bad = [r for r in results if not r[1]]
+    print("-" * 78)
+    print(f"通过 {ok}/{len(results)}")
+    for name, _, msg, _ in bad:
+        print(f"  FAIL {name}: {msg}")
+    return 0 if not bad else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

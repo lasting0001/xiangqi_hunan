@@ -5,6 +5,7 @@ Duffish 3 走 UCI 子进程，纯 Python 实现，无第三方依赖（numpy 在
 > **前置：引擎二进制不入库。** 仓库不含 `Duffish3_bmi2.exe` 与 `xiangqi-agg20260512.nnue`（第三方再分发风险）。
 > 请自备引擎，放到 `引擎/Duffish3/` 下；或用环境变量 `XIANGQI_ENGINE_DIR`（引擎目录）/ `XIANGQI_ENGINE_EXE`（可执行文件）指定。
 > 缺失时 `xq/uci.py` 会在启动子进程处直接报 `FileNotFoundError`，其余模块（`dataset.py`）仍可离线跑。
+> 打包产物 `dist/` 内含第三方引擎与权重，同样不入库。
 
 ---
 
@@ -48,6 +49,10 @@ top-3 >= 60%          : PASS
 xq/
   board.py          棋盘：FEN / UCI 走法 / 合法着生成 / Zobrist（含将帅照面）
   uci.py            Duffish3 封装：常驻进程 + 读线程 + 超时重拉 + MultiPV 解析
+  uci_engine.py     UCI/UCCI 协议壳（GUI 用这个）
+  paths.py          运行时路径解析：源码 / exe 打包后都能找到 data 与引擎
+  winjob.py         Job Object：子进程随父进程一起结束
+  watchdog.py       父进程看门狗：GUI 强杀进程时不留孤儿
   dataset.py        PGN -> 分桶 -> 切分 -> 先验表 + 留出局面
   score.py          引擎打分包（并行，可续跑）——只跑一次
   policy.py         三层概率模型 + 指标
@@ -55,18 +60,34 @@ xq/
   eval.py           验收：指标表 + 三条断言
   selfplay.py       200 盘自对弈
   check_sampling.py 期望值 vs 实际采样校验
-  uci_engine.py     UCI/UCCI 协议壳（GUI 用这个）
-hunan_uci.bat       Windows 启动器
+hunan_engine.py     打包入口（等价于 python -m xq.uci_engine）
+hunan_uci.bat       Windows 启动器（源码模式）
+tools/build_exe.py  打 exe：单文件 + 目录版，内置 data/ 与引擎
+tools/test_engine.py 协议全面测试（35 项）
 data/               raw 棋谱 / 先验表 / 打分缓存 / 参数 / 结果 / 自对弈棋谱
+dist/               打包产物（不入库）：
+                      HunanSampler.exe            单文件，GUI 直接加载
+                      HunanSampler/HunanSampler.exe 目录版
 ```
 
 ## 4. 给象棋 GUI 用
 
-先跑 `hunan_uci.bat`，或在 GUI 里填 `python.exe -m xq.uci_engine`（工作目录设项目根）。
-双协议：UCI 与 UCCI 都认。详见 **`UCI使用说明.md`**。
+直接加载 exe，**不用装 Python**：
+
+```
+dist\HunanSampler.exe
+```
+
+双协议：UCI 与 UCCI 都认（`uci`→`uciok`，`ucci`→`ucciok`）。详见 **`UCI使用说明.md`**。
+
+加载慢、GUI 报「引擎未在预期时间内响应」时：每次运行都会写 `HunanSampler.log`（exe 同级，写不进去就落 `%TEMP%`），
+里面 `>>` 是 GUI 的命令、`<<` 是引擎的回复、每行带毫秒时间戳；`HunanSampler.exe --diag` 会打印各阶段耗时。
 
 ```bash
-python -m xq.uci_engine        # 协议壳，GUI 直接加载这个
+python tools/build_exe.py        # 重新出 exe（内置 data/ + Duffish3 + NNUE）
+python tools/test_engine.py      # 40 项协议测试，当前 40/40 通过
+python -m xq.uci_engine          # 源码模式，等价于 exe
+python -m xq.uci_engine --diag   # 启动各阶段耗时自检
 ```
 
 ## 5. 复现

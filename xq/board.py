@@ -85,8 +85,10 @@ class Board:
                     sq[r * 9 + f] = ch
                     f += 1
             assert f == 9, f"bad FEN row width: {row}"
-        side = fen.split()[1] if len(fen.split()) > 1 else "w"
-        return cls(sq, RED if side == "w" else BLACK)
+        toks = fen.split()
+        side = toks[1].lower() if len(toks) > 1 else "w"
+        # UCI/多数 GUI 用 "w"；部分 UCCI 软件（象棋巫师等）用 "r"/"red" 表示红方。
+        return cls(sq, BLACK if side in ("b", "black") else RED)
 
     def to_fen(self, ply=1, halfmove=0):
         out = []
