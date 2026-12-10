@@ -31,7 +31,7 @@ ROOT = _paths.app_dir()
 DATA = _paths.data_dir()
 
 NAME = "Hunan Sampler"
-VERSION = "1.3"
+VERSION = "1.4"
 AUTHOR = "xiangqi_hunan"
 
 # 握手必须在 GUI 的超时窗口内回，所以重活（载先验表、拉引擎、加载 NNUE）
@@ -48,8 +48,11 @@ READY_WAIT_MS = 1500
 # 两步都只在 GUI 真的给了时间预算时启用；go depth N / infinite / ponder 一律不介入。
 MIN_DEPTH = 4              # A 允许降到的最低深度，再低 Δcp 就没意义了
 BUDGET_SAFETY = 0.9        # 只拿 90% 预算出分，剩下 10% 留给 IPC 与采样开销
-PAD_FRAC = (0.35, 0.75)    # 停顿取预算的这个比例区间，随机化，避免节奏像机器
-PAD_MIN_MS = 40            # 更短的停顿没意义，反而拖累响应
+# B 的目标时长 = 棋软给的预算 + [ThinkRandomMin, ThinkRandMax] 的随机抖动，
+# 再夹进这个区间。抖动可为负（提前落子）也可为正（故意想久一点）；
+# 夹紧是为了兜住"预算 0"和"预算十分钟"这两种极端，别真等成 0 或等成小时。
+THINK_MIN_MS = 100
+THINK_MAX_MS = 30000
 # Depth -> 单步耗时上界（ms，MultiPV=8）。运行时用实测值做 EMA 修正，
 # 所以换机器、换局面类型都会自动收敛，不需要重标。
 DEPTH_COST_MS = {2: 1, 3: 3, 4: 6, 5: 10, 6: 20, 7: 45, 8: 100,
@@ -69,7 +72,8 @@ OPTIONS = [
     ("BookWeight", "spin", -1, -1, 100),
     ("BookEnabled", "check", "true", None, None),
     ("BookFile", "string", "auto", None, None),
-    ("ThinkMax", "spin", 2500, 0, 20000),
+    ("ThinkRandomMin", "spin", 0, -30000, 30000),
+    ("ThinkRandMax", "spin", 0, -30000, 30000),
     ("Seed", "spin", 0, 0, 999999),
 ]
 
@@ -162,7 +166,8 @@ class Sampler:
         self.opt["Temperature"] = 100
         self.opt["BookWeight"] = -1
         self.opt["BookEnabled"] = True
-        self.opt["ThinkMax"] = 2500
+        self.opt["ThinkRandomMin"] = 0
+        self.opt["ThinkRandMax"] = 0
         self.opt["Seed"] = 0
         self.rng = random.Random()
         # 停顿用独立的随机流：否则补齐会消耗采样流，让 Seed 的可复现性
@@ -348,13 +353,20 @@ class Sampler:
         return d
 
     def _pad_target(self, budget):
-        """B 补齐：这一步"看起来思考"多久。None = 不补。"""
-        pad_max = int(self.opt.get("ThinkMax") or 0)
-        if budget is None or pad_max <= 0:
+        """B 补齐：这一步"看起来思考"多久。None = 不补（棋软没给时间）。
+
+        目标 = 棋软给的预算 + [ThinkRandomMin, ThinkRandMax] 里抽一个抖动，
+        再夹进 [THINK_MIN_MS, THINK_MAX_MS]。两个参数默认都是 0，也就是
+        "预算多少就补多少"；把 Min 调负就是提前落子，把 Max 调正就是想久一点。
+        """
+        if budget is None:
             return None
-        t = budget * self.pad_rng.uniform(*PAD_FRAC)
-        t = min(t, float(pad_max))
-        return t if t >= PAD_MIN_MS else None
+        lo = int(self.opt.get("ThinkRandomMin") or 0)
+        hi = int(self.opt.get("ThinkRandMax") or 0)
+        if lo > hi:                      # 填反了也认，按区间处理
+            lo, hi = hi, lo
+        t = budget + self.pad_rng.randint(lo, hi)
+        return float(min(max(t, THINK_MIN_MS), THINK_MAX_MS))
 
     def _pad_until(self, t0, target_ms):
         """补停顿，期间随时响应 stop / position（它们会置 _stop_flag）。"""
@@ -627,7 +639,11 @@ class Sampler:
         else:
             out(f"info depth {depth} score cp {int(cp or 0)} pv {mv}")
         b0, T0, wb0, _ = self.current_params()
-        out(f"info string bucket={b0} T={T0:.3f} w_b={wb0:.2f} p={pr:.4f}")
+        # budget/target 也打出来：GUI 日志里能直接看到这一步"应该"花多久，
+        # 排查超时不用再翻 HunanSampler.log。
+        out(f"info string bucket={b0} T={T0:.3f} w_b={wb0:.2f} p={pr:.4f}"
+            f" budget={'-' if budget is None else int(budget)}"
+            f" target={'-' if target is None else int(target)}")
         # B 补齐：出分已经算完，这里只把"思考时长"垫到目标值，不改着法。
         # wait_mode 下本来就是"算完挂起等 stop"，不需要也不应该再补。
         if target is not None and not wait_mode:

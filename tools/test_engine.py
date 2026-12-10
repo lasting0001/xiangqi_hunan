@@ -12,7 +12,8 @@
     go infinite + stop、go ponder + ponderhit、banmoves、
     将死局面回 0000、垃圾命令容错、协议流纯净度、
     连续 80 手对局、40 次快速连发、Hash/Level/Seed/Temperature 选项、
-    时间控制（movetime 预算、深度兜底、wtime 折算、补齐中 stop、不补齐场景）、
+    时间控制（movetime 预算、随机抖动、数值保护、深度兜底、wtime 折算、
+    补齐中 stop、无预算不补齐）、
     退出码、无残留引擎进程、工作目录无关、中文路径、单实例/双实例、无 Python 依赖。
 """
 import argparse
@@ -223,6 +224,8 @@ def t_option_defaults(e):
         "BookWeight": ("spin", "-1", "-1", "100"),
         "BookEnabled": ("check", "true", None, None),
         "BookFile": ("string", "auto", None, None),
+        "ThinkRandomMin": ("spin", "0", "-30000", "30000"),
+        "ThinkRandMax": ("spin", "0", "-30000", "30000"),
         "Seed": ("spin", "0", "0", "999999"),
     }
     for k, v in expect.items():
@@ -713,25 +716,70 @@ def go_ms(e, cmd, timeout=60.0):
 
 
 def t_time_movetime(e):
+    """默认 ThinkRandomMin=ThinkRandMax=0：预算多少就补多少。"""
     e.send("ucinewgame")
     e.sync()
     e.send("setoption name Depth value 8")
-    e.send("setoption name ThinkMax value 5000")
     e.send("position startpos")
     rows = []
     for budget in (200, 800, 2000):
         mv, ms, _ = go_ms(e, f"go movetime {budget}")
         assert mv in legal_moves(START_FEN), f"movetime {budget} 返回 {mv} 非法"
         assert ms <= budget + 300, f"movetime {budget} 用了 {ms:.0f}ms，超预算"
-        assert ms >= budget * 0.35 * 0.8, f"movetime {budget} 只用了 {ms:.0f}ms，没补齐"
+        assert ms >= budget - 60, f"movetime {budget} 只用了 {ms:.0f}ms，没补到位"
         rows.append(f"{budget}->{ms:.0f}")
-    return "预算内且不秒回 " + "  ".join(rows)
+    return "按预算补齐 " + "  ".join(rows)
+
+
+def t_time_jitter(e):
+    """正抖动加时长、负抖动减时长。"""
+    e.send("ucinewgame")
+    e.sync()
+    e.send("setoption name Depth value 6")
+    e.send("position startpos")
+    e.send("setoption name ThinkRandomMin value 400")
+    e.send("setoption name ThinkRandMax value 400")
+    _, ms, _ = go_ms(e, "go movetime 400")
+    assert 740 <= ms <= 1100, f"+400 抖动后应约 800ms，实耗 {ms:.0f}ms"
+    e.send("setoption name ThinkRandomMin value -300")
+    e.send("setoption name ThinkRandMax value -300")
+    _, ms2, _ = go_ms(e, "go movetime 600")
+    assert 240 <= ms2 <= 520, f"-300 抖动后应约 300ms，实耗 {ms2:.0f}ms"
+    return f"movetime 400 +400 -> {ms:.0f}ms；movetime 600 -300 -> {ms2:.0f}ms"
+
+
+def t_time_clamp(e):
+    """数值保护：最终时长夹在 [100, 30000]，负抖动也压不到 0。"""
+    e.send("ucinewgame")
+    e.sync()
+    e.send("setoption name Depth value 6")
+    e.send("position startpos")
+    _, ms, _ = go_ms(e, "go movetime 50")
+    assert 90 <= ms <= 300, f"下界保护失效: {ms:.0f}ms"
+    e.send("setoption name ThinkRandomMin value -60000")
+    e.send("setoption name ThinkRandMax value -60000")
+    _, ms2, _ = go_ms(e, "go movetime 500")
+    assert 90 <= ms2 <= 300, f"负抖动没被夹住: {ms2:.0f}ms"
+    # 上界不靠真等 30 s 验证：从 info string 读 target，然后立刻 stop
+    e.send("setoption name ThinkRandomMin value 0")
+    e.send("setoption name ThinkRandMax value 0")
+    e.send("position startpos")
+    e.send("go movetime 60000")
+    got, ok = e.read_until(lambda l: "info string" in l, 20)
+    assert ok, f"没等到 info string: {got[-3:]}"
+    line = [l for l in got if "info string" in l][-1]
+    assert "target=30000" in line, f"上界保护失效: {line}"
+    t0 = time.time()
+    e.send("stop")
+    got, ok = e.read_until(lambda l: l.startswith("bestmove"), 5)
+    dt = (time.time() - t0) * 1000
+    assert ok and dt <= 400, f"上界场景 stop 后没及时回: {dt:.0f}ms"
+    return f"下界 50->{ms:.0f}ms、负抖动->{ms2:.0f}ms、上界 target=30000 且 stop {dt:.0f}ms"
 
 
 def t_time_depth_fallback(e):
     e.send("ucinewgame")
     e.sync()
-    e.send("setoption name ThinkMax value 5000")
     e.send("setoption name Depth value 16")
     e.send("position startpos")
     mv, ms, got = go_ms(e, "go movetime 400")
@@ -748,21 +796,19 @@ def t_time_wtime(e):
     e.send("ucinewgame")
     e.sync()
     e.send("setoption name Depth value 8")
-    e.send("setoption name ThinkMax value 5000")
     e.send("position startpos")
     mv, ms, _ = go_ms(e, "go wtime 8000 btime 8000 movestogo 20")
     assert mv in legal_moves(START_FEN), f"返回 {mv} 非法"
-    assert 60 <= ms <= 800, f"8000/mtg20 折算预算约 400ms，实耗 {ms:.0f}ms"
+    assert 340 <= ms <= 750, f"8000/mtg20 折算预算 400ms，实耗 {ms:.0f}ms"
     mv2, ms2, _ = go_ms(e, "go wtime 800 btime 800")
     assert mv2 in legal_moves(START_FEN), f"返回 {mv2} 非法"
-    assert ms2 <= 250, f"只剩 800ms 还用了 {ms2:.0f}ms"
-    return f"8000/mtg20 -> {ms:.0f}ms；800 -> {ms2:.0f}ms（不拖）"
+    assert 90 <= ms2 <= 300, f"只剩 800ms 应夹到 100ms 左右，实耗 {ms2:.0f}ms"
+    return f"8000/mtg20 -> {ms:.0f}ms；800 -> {ms2:.0f}ms"
 
 
 def t_time_stop_during_pad(e):
     e.send("ucinewgame")
     e.sync()
-    e.send("setoption name ThinkMax value 5000")
     e.send("setoption name Depth value 6")
     e.send("position startpos")
     e.send("go movetime 3000")
@@ -776,17 +822,18 @@ def t_time_stop_during_pad(e):
     return f"补齐中 stop -> {dt:.0f}ms 回 bestmove"
 
 
-def t_time_no_pad(e):
+def t_time_no_budget(e):
+    """棋软没给时间（go depth N）时既不补齐也不降深度。"""
     e.send("ucinewgame")
     e.sync()
     e.send("setoption name Depth value 6")
     e.send("position startpos")
-    _, ms, _ = go_ms(e, "go depth 6")
+    mv, ms, got = go_ms(e, "go depth 6")
+    assert mv in legal_moves(START_FEN), f"返回 {mv} 非法"
     assert ms <= 400, f"go depth 6 被补齐拖慢: {ms:.0f}ms"
-    e.send("setoption name ThinkMax value 0")
-    _, ms2, _ = go_ms(e, "go movetime 2000")
-    assert ms2 <= 400, f"ThinkMax=0 仍在补齐: {ms2:.0f}ms"
-    return f"go depth 6 -> {ms:.0f}ms；ThinkMax=0 + movetime 2000 -> {ms2:.0f}ms"
+    line = [l for l in got if "info string" in l]
+    assert line and "budget=- target=-" in line[-1], f"无预算时不该有 target: {line}"
+    return f"go depth 6 -> {ms:.0f}ms，info 里 budget/target 均为 -"
 
 
 # --------------------------------------------------------------------------
@@ -874,10 +921,12 @@ def main():
         run("低温退化为最优着", with_engine(t_temperature_monotone, ref_top))
     run("go 参数形式", with_engine(t_go_variants))
     run("movetime 预算", with_engine(t_time_movetime))
+    run("随机抖动", with_engine(t_time_jitter))
+    run("时长数值保护", with_engine(t_time_clamp))
     run("深度兜底", with_engine(t_time_depth_fallback))
     run("wtime 折算", with_engine(t_time_wtime))
     run("补齐中 stop", with_engine(t_time_stop_during_pad))
-    run("不补齐场景", with_engine(t_time_no_pad))
+    run("无预算不补齐", with_engine(t_time_no_budget))
     run("80 手连续对局", with_engine(t_game_80_plies))
     run("40 次快速连发", with_engine(t_rapid_fire))
     run("协议流纯净度", with_engine(t_protocol_purity))
