@@ -31,7 +31,7 @@ ROOT = _paths.app_dir()
 DATA = _paths.data_dir()
 
 NAME = "Hunan Sampler"
-VERSION = "1.4"
+VERSION = "1.5"
 AUTHOR = "xiangqi_hunan"
 
 # 握手必须在 GUI 的超时窗口内回，所以重活（载先验表、拉引擎、加载 NNUE）
@@ -72,6 +72,9 @@ OPTIONS = [
     ("BookWeight", "spin", -1, -1, 100),
     ("BookEnabled", "check", "true", None, None),
     ("BookFile", "string", "auto", None, None),
+    # 重复禁令：禁止走成同一局面的第 N 次出现，0 = 关闭。
+    # 默认 3 是"三次重复"，比天天象棋的 5 次更严一点，想要贴平台就调到 5。
+    ("RepeatBan", "spin", 3, 0, 20),
     ("ThinkRandomMin", "spin", 0, -30000, 30000),
     ("ThinkRandMax", "spin", 0, -30000, 30000),
     ("Seed", "spin", 0, 0, 999999),
@@ -166,6 +169,7 @@ class Sampler:
         self.opt["Temperature"] = 100
         self.opt["BookWeight"] = -1
         self.opt["BookEnabled"] = True
+        self.opt["RepeatBan"] = 3
         self.opt["ThinkRandomMin"] = 0
         self.opt["ThinkRandMax"] = 0
         self.opt["Seed"] = 0
@@ -176,6 +180,9 @@ class Sampler:
         self._cost = dict(DEPTH_COST_MS)
         self.banned = []
         self.board = Board.start()
+        # 上一步 bestmove 走完之后的局面。GUI 只发当前 FEN 时，靠它把
+        # "对面刚走的那一步"反推出来，历史才不会断。
+        self._after_my = None
         self.eng = None
         self._eng_lock = threading.Lock()
         self._ready = threading.Event()
@@ -491,12 +498,107 @@ class Sampler:
                 # 后续着法依赖这一步，继续执行只会越来越偏，到此为止
                 log(f"[hunan] 着法 {mv} 无法执行（{e}），其后着法一并放弃")
                 break
+        bd.history = self._merge_history(bd)
         self.board = bd
+
+    # ---------- 历史重建 ----------
+    def _merge_history(self, bd):
+        """把新局面的 hash 链接到已知历史上，尽量不丢重复计数。
+
+        GUI 发 position 有四种常见形态，这里都能接住：
+          ① startpos + 全量 moves  -> 从根重建（命中 idx=0）
+          ② fen + 增量 moves       -> 从该 fen 续接
+          ③ 只发当前 fen           -> 反推对面刚走的那一步（_after_my 一层推断）
+          ④ 悔棋 / 换局            -> 回退截断，或彻底重置
+        """
+        old = self.board.history if self.board else []
+        new = bd.history
+        if not old or not new:
+            return new
+        # ①/②/④：新链的起点在我们已知历史里，就从那里接上（取最后一次出现，
+        # 这样"同一局面重复出现后再往前推"也能落到正确位置）
+        for i in range(len(old) - 1, -1, -1):
+            if old[i] == new[0]:
+                return old[:i] + new
+        # ③ 只给了当前局面：反推一步
+        if len(new) == 1:
+            for src in (self._after_my, self.board):
+                if src is None:
+                    continue
+                if self._infer_move(src, new[0]) is not None:
+                    return old + [new[0]]
+        # 未知跳转（导入棋谱 / 换了对手）：只能重置
+        uilog.write(f"历史无法续接（旧 {len(old)} 步），重置为 {len(new)} 步")
+        return new
+
+    @staticmethod
+    def _infer_move(bd, target_hash):
+        """在 bd 的所有合法着里，找出走完 hash 等于 target_hash 的那一步。"""
+        try:
+            for mv in bd.gen_moves():
+                b = bd.copy()
+                b.apply_uci(mv)
+                if b.hash == target_hash:
+                    return mv
+        except Exception:
+            return None
+        return None
+
+    def _repeat_ban(self, bd, mv, n):
+        """走 mv 之后该局面是第几次出现；达到 n 次即触犯重复禁令。"""
+        if n <= 0:
+            return False
+        try:
+            b = bd.copy()
+            b.apply_uci(mv)
+            return bd.history.count(b.hash) + 1 >= n
+        except Exception:
+            return False
 
     def cmd_banmoves(self, line):
         self.banned = [m.lower() for m in line.split()[1:] if _is_move(m.lower())]
 
     # ---------- 走子 ----------
+    def _apply_repeat_ban(self, bd, cands, legal, depth, cancel=None):
+        """重复禁令：把"走成第 N 次重复"的候选剔掉。
+
+        首选被禁时不做"取第二名"——那样等于让引擎带着错误计划往下走，
+        而是用 searchmoves 在"合法且不重复"的集合里重搜一次，让它真的重新规划。
+        若全部候选都被禁，则允许违规（平台这时候也没得变）。
+        """
+        n = int(self.opt.get("RepeatBan") or 0)
+        if n <= 0 or not cands:
+            return cands
+        hit = [c["move"] for c in cands if self._repeat_ban(bd, c["move"], n)]
+        if not hit:
+            return cands
+        if cands[0]["move"] not in hit:
+            # 首选没犯规，只把犯规的候选摘掉即可
+            rest = [c for c in cands if c["move"] not in hit]
+            uilog.write(f"重复禁令 N={n}：摘掉 {len(hit)} 个候选 {hit[:4]}")
+            return rest or cands
+        allow = [m for m in sorted(legal)
+                 if m not in self.banned and not self._repeat_ban(bd, m, n)]
+        if not allow:
+            uilog.write(f"重复禁令 N={n}：无合法变着，按原候选走")
+            return cands
+        uilog.write(f"重复禁令 N={n}：首选 {cands[0]['move']} 被禁，"
+                    f"在 {len(allow)} 个合法着里重搜")
+        t2 = time.perf_counter()
+        try:
+            more = self.eng.analyse(bd.to_fen(), depth=depth,
+                                    multipv=max(2, min(len(allow), int(self.opt["MultiPV"]))),
+                                    cancel=cancel, searchmoves=allow)
+        except Exception as e:
+            uilog.write(f"重搜失败 {e!r}，退化为摘候选")
+            return [c for c in cands if c["move"] not in hit] or cands
+        self._note_cost(depth, _ms(t2))
+        ok = set(allow)
+        more = [c for c in more if c["move"] in ok]
+        if more:
+            return more
+        return [c for c in cands if c["move"] not in hit] or cands
+
     def _sample_move(self, depth, cancel=None):
         """返回 (move, cp, mate, p)。mate 为 None 表示普通分。"""
         self.ensure_ready()
@@ -514,6 +616,9 @@ class Sampler:
         if cancel is None or not cancel.is_set():
             self._note_cost(depth, _ms(t_eng))
         cands = [c for c in cands if c["move"] in legal and c["move"] not in self.banned]
+        if not cands:
+            return self.rng.choice(fallback), 0, None, 0.0
+        cands = self._apply_repeat_ban(bd, cands, legal, depth, cancel)
         if not cands:
             return self.rng.choice(fallback), 0, None, 0.0
         cps = [score_to_cp(c) for c in cands]
@@ -617,6 +722,7 @@ class Sampler:
 
     def _run_search(self, depth, wait_mode, gen, target=None, budget=None, t0=None):
         t0 = t0 or time.perf_counter()
+        bd0 = self.board          # 记住本次搜索的局面，历史长度和续接都以它为准
         try:
             mv, cp, mate, pr = self._sample_move(depth, self._cancel)
         except Exception as e:
@@ -630,6 +736,7 @@ class Sampler:
         if mv is None:
             # 被将死/困毙：不管 GUI 发的是 go 还是 go infinite，都必须立刻回，
             # 否则 GUI 会一直等 bestmove 卡死
+            self._after_my = None
             out("bestmove 0000")
             return
         # UCI 只认 score cp <int> 或 score mate <int>，必须分开写，
@@ -643,7 +750,8 @@ class Sampler:
         # 排查超时不用再翻 HunanSampler.log。
         out(f"info string bucket={b0} T={T0:.3f} w_b={wb0:.2f} p={pr:.4f}"
             f" budget={'-' if budget is None else int(budget)}"
-            f" target={'-' if target is None else int(target)}")
+            f" target={'-' if target is None else int(target)}"
+            f" hist={len(bd0.history)} rep={int(self.opt.get('RepeatBan') or 0)}")
         # B 补齐：出分已经算完，这里只把"思考时长"垫到目标值，不改着法。
         # wait_mode 下本来就是"算完挂起等 stop"，不需要也不应该再补。
         if target is not None and not wait_mode:
@@ -660,6 +768,15 @@ class Sampler:
                 uilog.write(f"{wait_mode} gen={gen} 已过期，丢弃 bestmove")
                 return
         out(f"bestmove {mv}")
+        # 把自己这一步落到棋盘上（不动 self.board，只留一份"走完之后"的快照）。
+        # 下一手 GUI 若只发当前 FEN，就能一层推断出对面走了哪步，历史不断。
+        if self.board is bd0:
+            try:
+                after = bd0.copy()
+                after.apply_uci(mv)
+                self._after_my = after
+            except Exception:
+                self._after_my = None
         uilog.write(f"bestmove {mv} 用时 {_ms(t0):.0f}ms depth={depth}"
                     f" budget={budget} target={'%.0f' % target if target else '-'}")
 
@@ -685,6 +802,7 @@ class Sampler:
             self._halt_search()
             self.board = Board.start()
             self.banned = []
+            self._after_my = None
             self.ensure_ready()
             with self._eng_lock:
                 eng = self.eng

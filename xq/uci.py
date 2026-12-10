@@ -152,17 +152,26 @@ class Engine:
         self.sync()
 
     # ---------------- 分析 ----------------
-    def analyse(self, fen, depth=6, multipv=6, timeout=None, cancel=None):
+    def analyse(self, fen, depth=6, multipv=6, timeout=None, cancel=None,
+                searchmoves=None):
         """返回按引擎排名排序的候选： [{'move','cp','mate','depth'}]
 
         cancel 给一个 threading.Event：收到 stop 后置位，这里会向引擎发 stop，
         用当前已有候选尽快收尾，避免 GUI 里"点了停止还要等好几秒"。
+
+        searchmoves 限定根节点的候选集合（UCI 标准参数）。传进来之后引擎会
+        只在这些着法里搜索，也就是"排除式重搜"——把违规着法从根节点拿掉，
+        让它真的重新规划，而不是退化成"取第二名"。实测 Duffish3 支持该参数，
+        且因为搜索树变窄，通常比全量搜索更快。
         """
         if timeout:
             self.timeout = timeout
         self._set_multipv(multipv)
         self._send("position fen " + fen)
-        self._send(f"go depth {depth}")
+        go = f"go depth {depth}"
+        if searchmoves:
+            go += " searchmoves " + " ".join(searchmoves)
+        self._send(go)
         deadline = time.time() + self.timeout
         best = {}
         stopped = False

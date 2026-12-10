@@ -10,6 +10,7 @@
     握手（UCI/UCCI）、选项清单与默认值、isready、
     startpos / FEN / 带着法局面、着法合法性（用本仓库棋盘独立校验）、
     go infinite + stop、go ponder + ponderhit、banmoves、
+    重复禁令（RepeatBan）、历史重建（全量 moves / 仅 FEN / 单步推断 / 悔棋）、
     将死局面回 0000、垃圾命令容错、协议流纯净度、
     连续 80 手对局、40 次快速连发、Hash/Level/Seed/Temperature 选项、
     时间控制（movetime 预算、随机抖动、数值保护、深度兜底、wtime 折算、
@@ -53,6 +54,12 @@ MATED_FEN = "R3k4/R8/9/9/9/9/9/9/9/3K5 b - - 0 1"
 
 OPENING_MOVES = ["h2e2", "h9g7", "h0g2", "i9h9", "i0h0", "b9c7",
                  "b0c2", "b7b6", "a0b0", "a9b9"]
+
+# 重复禁令用例：黑方双车劣势，唯一"好棋"是车沿 f 线长将红帅。
+# 走完 PERP_CYCLE 后局面已出现 2 次，再走 f1f0 就是第 3 次重复。
+PERP_FEN = "4k4/9/9/5r3/9/9/9/9/1R7/R2K5 b - - 0 1"
+PERP_CYCLE = "f6f0 d0d1 f0f1 d1d0 f1f0 d0d1 f0f1 d1d0"
+PERP_REPEAT_MOVE = "f1f0"
 
 
 # --------------------------------------------------------------------------
@@ -180,6 +187,17 @@ def legal_moves(fen):
     return set(Board.from_fen(fen).gen_moves())
 
 
+def info_field(lines, key):
+    """从 info string 行里取 key=value（hist= / rep= / bucket= 等）。"""
+    for l in reversed(lines):
+        if not l.startswith("info string"):
+            continue
+        for tok in l.split():
+            if tok.startswith(key + "="):
+                return tok.split("=", 1)[1]
+    return None
+
+
 def timed(fn, *a, **kw):
     t0 = time.time()
     r = fn(*a, **kw)
@@ -224,6 +242,7 @@ def t_option_defaults(e):
         "BookWeight": ("spin", "-1", "-1", "100"),
         "BookEnabled": ("check", "true", None, None),
         "BookFile": ("string", "auto", None, None),
+        "RepeatBan": ("spin", "3", "0", "20"),
         "ThinkRandomMin": ("spin", "0", "-30000", "30000"),
         "ThinkRandMax": ("spin", "0", "-30000", "30000"),
         "Seed": ("spin", "0", "0", "999999"),
@@ -366,6 +385,90 @@ def t_banmoves(e):
     assert mv2 != mv1, f"禁着 {mv1} 未被排除"
     assert mv2 in legal_moves(START_FEN)
     return f"禁 {mv1} 后改走 {mv2}"
+
+
+def t_repeat_ban(e):
+    """重复禁令：同一局面第 N 次出现时不许再走，N 默认 3。"""
+    e.send("ucinewgame")
+    e.sync()
+    # 关闭禁令：引擎应该照旧选长将（这一步在 depth 6 下是唯一候选）
+    e.send("setoption name RepeatBan value 0")
+    e.sync()
+    e.send(f"position fen {PERP_FEN} moves {PERP_CYCLE}")
+    mv_off, _ = go_and_wait(e, "go depth 6", 30)
+    assert mv_off == PERP_REPEAT_MOVE, \
+        f"RepeatBan=0 时应走长将 {PERP_REPEAT_MOVE}，实际 {mv_off}"
+    # 打开禁令：必须变着
+    e.send("setoption name RepeatBan value 3")
+    e.sync()
+    e.send(f"position fen {PERP_FEN} moves {PERP_CYCLE}")
+    mv_on, got = go_and_wait(e, "go depth 6", 30)
+    assert mv_on != PERP_REPEAT_MOVE, f"RepeatBan=3 时仍走了 {PERP_REPEAT_MOVE}"
+    assert info_field(got, "rep") == "3", "info string 未回报 rep=3"
+    # 用本仓库棋盘独立复核：走出来这步不能造成第 3 次重复
+    bd = Board.from_fen(PERP_FEN)
+    for m in PERP_CYCLE.split():
+        bd.apply_uci(m)
+    assert mv_on in set(bd.gen_moves()), f"{mv_on} 不在合法着里"
+    after = bd.copy()
+    after.apply_uci(mv_on)
+    times = bd.history.count(after.hash) + 1
+    assert times < 3, f"{mv_on} 走完是第 {times} 次重复，仍属违规"
+    return f"关闭→{mv_off}，开启→{mv_on}（重复 {times} 次 < 3）"
+
+
+def t_repeat_ban_logic():
+    """不起引擎，直接验 _repeat_ban 的边界：N=3 禁、N=4 放、N=0 关。"""
+    from xq.uci_engine import Sampler
+    s = Sampler()
+    bd = Board.from_fen(PERP_FEN)
+    for m in PERP_CYCLE.split():
+        bd.apply_uci(m)
+    assert s._repeat_ban(bd, PERP_REPEAT_MOVE, 3), "N=3 时该着应被判违规"
+    assert not s._repeat_ban(bd, PERP_REPEAT_MOVE, 4), "N=4 时第 3 次重复应放行"
+    assert not s._repeat_ban(bd, PERP_REPEAT_MOVE, 0), "N=0 应关闭禁令"
+    assert not s._repeat_ban(bd, "f1b1", 3), "没有造成重复的着法不该被禁"
+    return "N=3 禁 / N=4 放 / N=0 关 / 新着放行"
+
+
+def t_history_rebuild(e):
+    """历史重建：四种 position 形态都要把 hash 链接上。"""
+    e.send("setoption name RepeatBan value 3")
+    e.sync()
+    e.send("ucinewgame")
+    e.sync()
+    bd = Board.start()
+    for m in OPENING_MOVES:
+        bd.apply_uci(m)
+
+    # ① startpos + 全量 moves
+    e.send("position startpos moves " + " ".join(OPENING_MOVES))
+    _, got = go_and_wait(e, "go depth 4", 30)
+    h1 = info_field(got, "hist")
+    assert h1 == "11", f"startpos+10 步 hist 应为 11，实际 {h1}"
+
+    # ② 同一局面只发 FEN（不带 moves）
+    e.send("position fen " + bd.to_fen())
+    mv2, got = go_and_wait(e, "go depth 4", 30)
+    h2 = info_field(got, "hist")
+    assert h2 == "11", f"只发 FEN 时 hist 应保持 11，实际 {h2}"
+
+    # ③ 我方一步 + 对方一步后只发结果 FEN（靠 _after_my 一层推断）
+    bd2 = bd.copy()
+    bd2.apply_uci(mv2)
+    reply = sorted(bd2.gen_moves())[0]
+    bd2.apply_uci(reply)
+    e.send("position fen " + bd2.to_fen())
+    _, got = go_and_wait(e, "go depth 4", 30)
+    h3 = info_field(got, "hist")
+    assert h3 == "12", f"单步推断后 hist 应为 12，实际 {h3}"
+
+    # ④ 悔棋回退到第 6 手
+    e.send("position startpos moves " + " ".join(OPENING_MOVES[:6]))
+    _, got = go_and_wait(e, "go depth 4", 30)
+    h4 = info_field(got, "hist")
+    assert h4 == "7", f"悔棋后 hist 应为 7，实际 {h4}"
+    return f"hist {h1}→{h2}→{h3}→{h4}（重建/续接/推断/回退）"
 
 
 def t_illegal_move(e):
@@ -910,6 +1013,9 @@ def main():
     run("被将死回 0000", with_engine(t_mated_position))
     run("将死 + infinite", with_engine(t_mated_infinite))
     run("banmoves", with_engine(t_banmoves))
+    run("重复禁令", with_engine(t_repeat_ban))
+    run("重复禁令边界", t_repeat_ban_logic)
+    run("历史重建", with_engine(t_history_rebuild))
     run("非法着法容错", with_engine(t_illegal_move))
     run("垃圾命令容错", with_engine(t_junk_commands))
     run("运行期改选项", with_engine(t_options_runtime))
