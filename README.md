@@ -63,7 +63,7 @@ xq/
 hunan_engine.py     打包入口（等价于 python -m xq.uci_engine）
 hunan_uci.bat       Windows 启动器（源码模式）
 tools/build_exe.py  打 exe：单文件 + 目录版，内置 data/ 与引擎
-tools/test_engine.py 协议全面测试（35 项）
+tools/test_engine.py 协议全面测试（45 项）
 data/               raw 棋谱 / 先验表 / 打分缓存 / 参数 / 结果 / 自对弈棋谱
 dist/               打包产物（不入库）：
                       HunanSampler.exe            单文件，GUI 直接加载
@@ -80,12 +80,16 @@ dist\HunanSampler.exe
 
 双协议：UCI 与 UCCI 都认（`uci`→`uciok`，`ucci`→`ucciok`）。详见 **`UCI使用说明.md`**。
 
+时间控制：GUI 给的 `movetime` / `wtime btime` 会被真正执行——预算太小自动降深度防超时（A 兜底），
+出分后再补一段随机停顿让节奏像人（B 补齐）。`go depth N` / `infinite` / `ponder` 不受影响。
+`ThinkMax`（默认 2500ms）是单步停顿上限，设 0 关闭补齐、只保留防超时。
+
 加载慢、GUI 报「引擎未在预期时间内响应」时：每次运行都会写 `HunanSampler.log`（exe 同级，写不进去就落 `%TEMP%`），
 里面 `>>` 是 GUI 的命令、`<<` 是引擎的回复、每行带毫秒时间戳；`HunanSampler.exe --diag` 会打印各阶段耗时。
 
 ```bash
 python tools/build_exe.py        # 重新出 exe（内置 data/ + Duffish3 + NNUE）
-python tools/test_engine.py      # 40 项协议测试，当前 40/40 通过
+python tools/test_engine.py      # 45 项协议测试，当前 45/45 通过
 python -m xq.uci_engine          # 源码模式，等价于 exe
 python -m xq.uci_engine --diag   # 启动各阶段耗时自检
 ```

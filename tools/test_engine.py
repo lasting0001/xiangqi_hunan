@@ -12,6 +12,7 @@
     go infinite + stop、go ponder + ponderhit、banmoves、
     将死局面回 0000、垃圾命令容错、协议流纯净度、
     连续 80 手对局、40 次快速连发、Hash/Level/Seed/Temperature 选项、
+    时间控制（movetime 预算、深度兜底、wtime 折算、补齐中 stop、不补齐场景）、
     退出码、无残留引擎进程、工作目录无关、中文路径、单实例/双实例、无 Python 依赖。
 """
 import argparse
@@ -703,6 +704,92 @@ def t_go_variants(e):
 
 
 # --------------------------------------------------------------------------
+# 时间控制
+# --------------------------------------------------------------------------
+def go_ms(e, cmd, timeout=60.0):
+    t0 = time.time()
+    mv, got = go_and_wait(e, cmd, timeout)
+    return mv, (time.time() - t0) * 1000.0, got
+
+
+def t_time_movetime(e):
+    e.send("ucinewgame")
+    e.sync()
+    e.send("setoption name Depth value 8")
+    e.send("setoption name ThinkMax value 5000")
+    e.send("position startpos")
+    rows = []
+    for budget in (200, 800, 2000):
+        mv, ms, _ = go_ms(e, f"go movetime {budget}")
+        assert mv in legal_moves(START_FEN), f"movetime {budget} 返回 {mv} 非法"
+        assert ms <= budget + 300, f"movetime {budget} 用了 {ms:.0f}ms，超预算"
+        assert ms >= budget * 0.35 * 0.8, f"movetime {budget} 只用了 {ms:.0f}ms，没补齐"
+        rows.append(f"{budget}->{ms:.0f}")
+    return "预算内且不秒回 " + "  ".join(rows)
+
+
+def t_time_depth_fallback(e):
+    e.send("ucinewgame")
+    e.sync()
+    e.send("setoption name ThinkMax value 5000")
+    e.send("setoption name Depth value 16")
+    e.send("position startpos")
+    mv, ms, got = go_ms(e, "go movetime 400")
+    assert mv in legal_moves(START_FEN), f"返回 {mv} 非法"
+    assert ms <= 400 + 300, f"movetime 400 用了 {ms:.0f}ms，A 兜底失效"
+    info = [l for l in got if l.startswith("info depth")]
+    assert info, "缺 info depth 行"
+    d = int(info[0].split()[2])
+    assert d < 16, f"预算装不下却没降深度: depth {d}"
+    return f"Depth 16 + 400ms 预算 -> depth {d}，实耗 {ms:.0f}ms"
+
+
+def t_time_wtime(e):
+    e.send("ucinewgame")
+    e.sync()
+    e.send("setoption name Depth value 8")
+    e.send("setoption name ThinkMax value 5000")
+    e.send("position startpos")
+    mv, ms, _ = go_ms(e, "go wtime 8000 btime 8000 movestogo 20")
+    assert mv in legal_moves(START_FEN), f"返回 {mv} 非法"
+    assert 60 <= ms <= 800, f"8000/mtg20 折算预算约 400ms，实耗 {ms:.0f}ms"
+    mv2, ms2, _ = go_ms(e, "go wtime 800 btime 800")
+    assert mv2 in legal_moves(START_FEN), f"返回 {mv2} 非法"
+    assert ms2 <= 250, f"只剩 800ms 还用了 {ms2:.0f}ms"
+    return f"8000/mtg20 -> {ms:.0f}ms；800 -> {ms2:.0f}ms（不拖）"
+
+
+def t_time_stop_during_pad(e):
+    e.send("ucinewgame")
+    e.sync()
+    e.send("setoption name ThinkMax value 5000")
+    e.send("setoption name Depth value 6")
+    e.send("position startpos")
+    e.send("go movetime 3000")
+    time.sleep(0.3)
+    t0 = time.time()
+    e.send("stop")
+    got, ok = e.read_until(lambda l: l.startswith("bestmove"), 5)
+    dt = (time.time() - t0) * 1000
+    assert ok, f"补齐期间 stop 没回 bestmove: {got[-3:]}"
+    assert dt <= 400, f"stop 到 bestmove 用了 {dt:.0f}ms"
+    return f"补齐中 stop -> {dt:.0f}ms 回 bestmove"
+
+
+def t_time_no_pad(e):
+    e.send("ucinewgame")
+    e.sync()
+    e.send("setoption name Depth value 6")
+    e.send("position startpos")
+    _, ms, _ = go_ms(e, "go depth 6")
+    assert ms <= 400, f"go depth 6 被补齐拖慢: {ms:.0f}ms"
+    e.send("setoption name ThinkMax value 0")
+    _, ms2, _ = go_ms(e, "go movetime 2000")
+    assert ms2 <= 400, f"ThinkMax=0 仍在补齐: {ms2:.0f}ms"
+    return f"go depth 6 -> {ms:.0f}ms；ThinkMax=0 + movetime 2000 -> {ms2:.0f}ms"
+
+
+# --------------------------------------------------------------------------
 # 主流程
 # --------------------------------------------------------------------------
 def main():
@@ -786,6 +873,11 @@ def main():
     if ref_top:
         run("低温退化为最优着", with_engine(t_temperature_monotone, ref_top))
     run("go 参数形式", with_engine(t_go_variants))
+    run("movetime 预算", with_engine(t_time_movetime))
+    run("深度兜底", with_engine(t_time_depth_fallback))
+    run("wtime 折算", with_engine(t_time_wtime))
+    run("补齐中 stop", with_engine(t_time_stop_during_pad))
+    run("不补齐场景", with_engine(t_time_no_pad))
     run("80 手连续对局", with_engine(t_game_80_plies))
     run("40 次快速连发", with_engine(t_rapid_fire))
     run("协议流纯净度", with_engine(t_protocol_purity))

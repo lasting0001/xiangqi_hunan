@@ -24,14 +24,14 @@ from pathlib import Path
 
 from . import paths as _paths
 from . import uilog
-from .board import Board, FILES
+from .board import Board, FILES, RED
 from .uci import Engine, score_to_cp, ENGINE_CWD, ENGINE_EXE
 
 ROOT = _paths.app_dir()
 DATA = _paths.data_dir()
 
 NAME = "Hunan Sampler"
-VERSION = "1.2"
+VERSION = "1.3"
 AUTHOR = "xiangqi_hunan"
 
 # 握手必须在 GUI 的超时窗口内回，所以重活（载先验表、拉引擎、加载 NNUE）
@@ -39,6 +39,22 @@ AUTHOR = "xiangqi_hunan"
 HANDSHAKE_DEADLINE_MS = 500
 # isready 最多为初始化等这么久；超过就先回 readyok（首步会慢一点，但不至于让 GUI 判死）
 READY_WAIT_MS = 1500
+
+# ---------- 时间控制 ----------
+# 耗时结构：搜索只负责"按 Depth 出分"（固定工作量），不负责控制节奏。
+# 所以时间预算要分两步花：
+#   A 兜底 —— 预算太小就压低 Depth，保证不超时（宁可变弱，不可超时判负）
+#   B 补齐 —— 出分之后补一段停顿，保证不会 10ms 落子（人不会那么快）
+# 两步都只在 GUI 真的给了时间预算时启用；go depth N / infinite / ponder 一律不介入。
+MIN_DEPTH = 4              # A 允许降到的最低深度，再低 Δcp 就没意义了
+BUDGET_SAFETY = 0.9        # 只拿 90% 预算出分，剩下 10% 留给 IPC 与采样开销
+PAD_FRAC = (0.35, 0.75)    # 停顿取预算的这个比例区间，随机化，避免节奏像机器
+PAD_MIN_MS = 40            # 更短的停顿没意义，反而拖累响应
+# Depth -> 单步耗时上界（ms，MultiPV=8）。运行时用实测值做 EMA 修正，
+# 所以换机器、换局面类型都会自动收敛，不需要重标。
+DEPTH_COST_MS = {2: 1, 3: 3, 4: 6, 5: 10, 6: 20, 7: 45, 8: 100,
+                 9: 200, 10: 400, 11: 800, 12: 1600, 13: 3200,
+                 14: 6400, 15: 12800, 16: 25600}
 
 # Level -> 桶。3=最强(t1 全国个人赛)，1=最弱(t3 杯赛/快棋)
 LEVEL_BUCKET = {3: "t1", 2: "t2", 1: "t3"}
@@ -53,6 +69,7 @@ OPTIONS = [
     ("BookWeight", "spin", -1, -1, 100),
     ("BookEnabled", "check", "true", None, None),
     ("BookFile", "string", "auto", None, None),
+    ("ThinkMax", "spin", 2500, 0, 20000),
     ("Seed", "spin", 0, 0, 999999),
 ]
 
@@ -145,8 +162,13 @@ class Sampler:
         self.opt["Temperature"] = 100
         self.opt["BookWeight"] = -1
         self.opt["BookEnabled"] = True
+        self.opt["ThinkMax"] = 2500
         self.opt["Seed"] = 0
         self.rng = random.Random()
+        # 停顿用独立的随机流：否则补齐会消耗采样流，让 Seed 的可复现性
+        # 变成"依赖 GUI 有没有给时间参数"，这不该发生。
+        self.pad_rng = random.Random()
+        self._cost = dict(DEPTH_COST_MS)
         self.banned = []
         self.board = Board.start()
         self.eng = None
@@ -268,6 +290,80 @@ class Sampler:
         tau = p["tau"]
         return b, T, w_b, tau
 
+    # ---------- 时间控制 ----------
+    def _est_ms(self, depth, mpv=None):
+        """按标定表估算某深度要花多久。MultiPV 近似线性放大节点量。"""
+        base = self._cost.get(int(depth))
+        if base is None:
+            base = DEPTH_COST_MS[max(DEPTH_COST_MS)]
+        m = max(1.0, (int(mpv or self.opt["MultiPV"]) / 8.0))
+        return base * m
+
+    def _note_cost(self, depth, ms):
+        """把实测耗时回灌进标定表（非对称 EMA：涨得快、落得慢）。
+
+        时间预算是硬约束，估算宁可偏高——偏低的代价是超时判负，偏高的代价
+        只是白白降一层深度。换机器/换局面风格靠它自动收敛。
+        """
+        d = int(depth)
+        ms = min(60000.0, max(0.5, float(ms)))
+        old = self._cost.get(d)
+        if old is None:
+            self._cost[d] = ms
+            return
+        w = 0.40 if ms > old else 0.20
+        self._cost[d] = min(60000.0, max(0.5, old + w * (ms - old)))
+
+    def _move_budget(self, times):
+        """把 go 的时间参数折算成"这一步最多能花多少 ms"。None = 不做时间控制。"""
+        if not times:
+            return None
+        if "movetime" in times:
+            return max(1, times["movetime"])
+        if "time" in times:
+            # UCCI：go time <ms> 就是本步可用时间
+            return max(1, times["time"])
+        red = self.board.side == RED
+        remain = times.get("wtime" if red else "btime")
+        if remain is None:
+            return None
+        if remain <= 0:
+            return 1                       # 读秒读光了：立刻回，别拖
+        inc = max(0, times.get("winc" if red else "binc", 0) or 0)
+        mtg = times.get("movestogo", 0) or 0
+        if mtg <= 0:
+            mtg = 30 if remain > 20000 else 20     # 包干制：按 30/20 步均分
+        budget = remain / float(mtg) + 0.7 * inc
+        # 硬上限：任何时候都不许吃掉超过两成的钟，快棋更保守
+        budget = min(budget, remain * (0.20 if remain > 5000 else 0.12))
+        return max(5, int(budget))
+
+    def _depth_for_budget(self, want, budget):
+        """A 兜底：估出来会超预算就一路压低深度。"""
+        lim = budget * BUDGET_SAFETY
+        mpv = max(2, int(self.opt["MultiPV"]))
+        d = int(want)
+        while d > MIN_DEPTH and self._est_ms(d, mpv) > lim:
+            d -= 1
+        return d
+
+    def _pad_target(self, budget):
+        """B 补齐：这一步"看起来思考"多久。None = 不补。"""
+        pad_max = int(self.opt.get("ThinkMax") or 0)
+        if budget is None or pad_max <= 0:
+            return None
+        t = budget * self.pad_rng.uniform(*PAD_FRAC)
+        t = min(t, float(pad_max))
+        return t if t >= PAD_MIN_MS else None
+
+    def _pad_until(self, t0, target_ms):
+        """补停顿，期间随时响应 stop / position（它们会置 _stop_flag）。"""
+        while not self._stop_flag:
+            left = target_ms - _ms(t0)
+            if left <= 0:
+                return
+            time.sleep(min(left, 5.0) / 1000.0)
+
     # ---------- 协议 ----------
     def cmd_uci(self, proto):
         out(f"id name {NAME} {VERSION}")
@@ -323,6 +419,7 @@ class Sampler:
             self._apply_engine_options()
         if name == "Seed":
             self.rng.seed(int(self.opt["Seed"]))
+            self.pad_rng.seed(int(self.opt["Seed"]) ^ 0x5EED5EED)
 
     def _apply_engine_options(self, force=False):
         """Hash/Threads 改动需要重拉引擎；初始化未完成时交给 _sync_engine_options 收尾。"""
@@ -398,8 +495,12 @@ class Sampler:
         fallback = sorted(legal)
         if not self.eng:
             return self.rng.choice(fallback), 0, None, 0.0
+        t_eng = time.perf_counter()
         cands = self.eng.analyse(bd.to_fen(), depth=depth,
                                  multipv=int(self.opt["MultiPV"]), cancel=cancel)
+        # 被 stop 打断的搜索只跑了一半深度，用它回灌会低估真实耗时，不能采信
+        if cancel is None or not cancel.is_set():
+            self._note_cost(depth, _ms(t_eng))
         cands = [c for c in cands if c["move"] in legal and c["move"] not in self.banned]
         if not cands:
             return self.rng.choice(fallback), 0, None, 0.0
@@ -433,15 +534,21 @@ class Sampler:
         return chosen["move"], chosen.get("cp"), chosen.get("mate"), pr[pick]
 
     def cmd_go(self, line):
+        # 预算从"收到 go"开始算，而不是从工作线程起来算：中间的引擎重启、
+        # 在途搜索回收都真实占用 GUI 的钟，不能让它们躲在预算之外。
+        t_go = time.perf_counter()
         toks = line.split()[1:]
         depth = int(self.opt["Depth"])
         wait_mode = None     # None = 算完立刻回；infinite/ponder = 压住等 stop/ponderhit
+        times = {}
+        explicit_depth = False
         i = 0
         while i < len(toks):
             t = toks[i]
             if t == "depth" and i + 1 < len(toks):
                 try:
                     depth = max(2, min(int(toks[i + 1]), 16))
+                    explicit_depth = True
                 except ValueError:
                     pass
                 i += 2
@@ -450,9 +557,25 @@ class Sampler:
                 i += 1
             elif t in ("movetime", "wtime", "btime", "winc", "binc",
                        "time", "nodes", "mate", "movestogo"):
+                if i + 1 < len(toks):
+                    try:
+                        times[t] = int(float(toks[i + 1]))
+                    except ValueError:
+                        pass
                 i += 2
             else:
                 i += 1
+
+        # 只有 GUI 真的给了时间预算才接管；`go depth N` 是显式要固定深度，
+        # infinite / ponder 是"算到被叫停"，三者都不该被时间控制改写。
+        budget = None if (explicit_depth or wait_mode) else self._move_budget(times)
+        if budget is not None:
+            fit = self._depth_for_budget(depth, budget)
+            if fit < depth:
+                uilog.write(f"预算 {budget}ms 装不下 depth {depth}"
+                            f"（估 {self._est_ms(depth):.0f}ms），降到 {fit}")
+                depth = fit
+        target = self._pad_target(budget)
 
         self._halt_search()
         if self._opt_dirty:
@@ -464,9 +587,10 @@ class Sampler:
         # 搜索一律丢到工作线程：主循环继续读命令，stop / position 才能即时生效，
         # 否则深度调高后 GUI 发 stop 也要等整段搜索算完，容易被判超时
         self._search_thread = threading.Thread(
-            target=self._run_search, args=(depth, wait_mode, gen),
+            target=self._run_search, args=(depth, wait_mode, gen, target, budget, t_go),
             daemon=True, name="search")
-        uilog.write(f"go depth={depth} wait={wait_mode} gen={gen}")
+        uilog.write(f"go depth={depth} wait={wait_mode} gen={gen} "
+                    f"budget={budget} target={'%.0f' % target if target else '-'}")
         self._search_thread.start()
 
     def _halt_search(self):
@@ -479,8 +603,8 @@ class Sampler:
             t.join(timeout=10)
         self._search_thread = None
 
-    def _run_search(self, depth, wait_mode, gen):
-        t0 = time.perf_counter()
+    def _run_search(self, depth, wait_mode, gen, target=None, budget=None, t0=None):
+        t0 = t0 or time.perf_counter()
         try:
             mv, cp, mate, pr = self._sample_move(depth, self._cancel)
         except Exception as e:
@@ -504,6 +628,13 @@ class Sampler:
             out(f"info depth {depth} score cp {int(cp or 0)} pv {mv}")
         b0, T0, wb0, _ = self.current_params()
         out(f"info string bucket={b0} T={T0:.3f} w_b={wb0:.2f} p={pr:.4f}")
+        # B 补齐：出分已经算完，这里只把"思考时长"垫到目标值，不改着法。
+        # wait_mode 下本来就是"算完挂起等 stop"，不需要也不应该再补。
+        if target is not None and not wait_mode:
+            self._pad_until(t0, target)
+            if gen != self._gen:
+                uilog.write(f"补齐期间 gen={gen} 已过期，丢弃 bestmove")
+                return
         if wait_mode:
             self._pending = mv
             while not self._stop_flag:
@@ -513,7 +644,8 @@ class Sampler:
                 uilog.write(f"{wait_mode} gen={gen} 已过期，丢弃 bestmove")
                 return
         out(f"bestmove {mv}")
-        uilog.write(f"bestmove {mv} 用时 {_ms(t0):.0f}ms depth={depth}")
+        uilog.write(f"bestmove {mv} 用时 {_ms(t0):.0f}ms depth={depth}"
+                    f" budget={budget} target={'%.0f' % target if target else '-'}")
 
     def cmd_stop(self):
         self._stop_flag = True

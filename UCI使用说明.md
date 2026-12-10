@@ -92,6 +92,7 @@ dist\HunanSampler.exe --version  # 版本号
 | `BookWeight` | spin | -1 | -1–100 | 棋谱先验权重 %，**-1 = 跟随 Level** |
 | `BookEnabled` | check | true | — | 关掉则退化为"纯引擎 + 温度" |
 | `BookFile` | string | auto | — | 先验表路径，默认 `data/book.pkl` |
+| `ThinkMax` | spin | 2500 | 0–20000 | 单步停顿上限 ms。**0 = 不补齐**（算完就回，只保留防超时） |
 | `Seed` | spin | 0 | 0–999999 | 随机种子，固定后同局面同参数结果可复现 |
 
 ### 关于 Level 的老实话
@@ -143,11 +144,26 @@ Level 3 · Temperature 10 · Depth 12
 
 支持 `go depth N` / `go infinite` / `go time N` / `go movetime N` / `go wtime btime …`。**不支持思考 ponder**（不会在 `bestmove` 里带 `ponder xxx`），GUI 自然会关掉后台思考。
 
+### 时间控制怎么执行（v1.3 起）
+
+搜索本身是"按 Depth 出固定工作量"，所以时间预算要分两步花，两步都只在 GUI **真的给了预算**时启用：
+
+| 步骤 | 做什么 | 目的 |
+|---|---|---|
+| **A 兜底** | 按标定表估算该 Depth 的耗时，装不下预算就逐层降深度（最低 4） | 绝不超时判负，宁可这一步变弱 |
+| **B 补齐** | 出分后补一段停顿，长度 = 预算 × 随机 35%~75%，再受 `ThinkMax` 封顶 | 不会 10ms 落子，节奏像人 |
+
+- `movetime N` → 预算 = N；`time N`（UCCI）→ 预算 = N。
+- `wtime/btime` → 预算 = 剩余 /（`movestogo` 或 30/20）+ 0.7×加秒，且不超过剩余的 20%（快棋 12%）。
+- `go depth N`、`go infinite`、`go ponder` 一律**不介入**——它们是"要固定深度"或"算到被叫停"。
+- 补齐期间收到 `stop` / `position` 会立刻中断，不会拖着不回。
+- 标定表（Depth→耗时）用实测值做非对称 EMA（涨得快、落得慢），换机器会自动收敛。
+
 ### 兵河五四
 1. `引擎` → `引擎管理` → `添加`
 2. 文件选 `dist\HunanSampler.exe`
 3. 协议选 **UCI**（也可 UCCI，两者都认）
-4. 确定后引擎列表出现 `Hunan Sampler 1.2`，参数在 `引擎参数` 里调
+4. 确定后引擎列表出现 `Hunan Sampler 1.3`，参数在 `引擎参数` 里调
 
 ### 象棋巫师（XQWizard）
 象棋巫师走 **UCCI**。`对弈` → `引擎设置` → 浏览到 `dist\HunanSampler.exe`，协议选 UCCI。
@@ -176,7 +192,18 @@ Level 3 · Temperature 10 · Depth 12
 | 单步 depth 12 / MultiPV 8 | 1.69 s |
 | 内存（先验表 + 引擎） | 约 200 MB |
 
-单步耗时与时间控制无关——`go movetime 3000` 也是算完就返回，不会故意拖到 3 秒。GUI 不会因此判超时。
+单步耗时现在受时间预算约束（v1.3 起）：`go movetime 2000` 会在 2000 ms 内回，且至少垫到约 700 ms；
+`go depth N` 仍然"算完就返回"，不受时间参数影响。
+
+| 场景 | 实测（同机） |
+|---|---|
+| `go movetime 200` | 98 ms |
+| `go movetime 800` | 521 ms |
+| `go movetime 2000` | 1483 ms |
+| `go wtime 8000 btime 8000 movestogo 20` | 161 ms（预算约 400 ms） |
+| `go wtime 800 btime 800`（快没时间） | 11 ms（不拖） |
+| `Depth 16` + `go movetime 400` | 自动降到 depth 9，217 ms |
+| `go depth 6`（无时间参数） | 21 ms（不补齐） |
 
 ---
 
@@ -207,6 +234,8 @@ Level 3 · Temperature 10 · Depth 12
 4. **候选集限定在引擎 MultiPV 前 N**，人类着法落在其外的约 6%，这部分必然失手。
 5. **没有 60 回合自然限着**，靠"重复 3 次 + 300 手"终止，长将/长捉的判罚依赖 GUI 侧。
 6. **打包后路径自动解析**：exe 同级 → 打包内置 → 源码仓库，中文目录已实测可用；只有想指向别处的引擎/先验表时才需要设置 `XIANGQI_ENGINE_DIR` / `XIANGQI_DATA_DIR`。
+7. **A 兜底会降深度，而降深度会改标定**：`τ`/`T` 是在 depth 6 拟合的，被预算压到 depth 4~5 时着法分布会比标定值更随机（这一步偏弱、偏野）。这是"宁可弱不可超时"的代价；想避免就调大 `Depth` 的时间预算（提高 `movetime` 或让 GUI 多给时间）。
+8. **B 补齐是"装出来的思考"**：停顿不改着法，只改节奏。真长考（`go infinite` + `stop`）仍然不走补齐逻辑。
 
 ---
 
@@ -223,8 +252,8 @@ python tools/build_exe.py --onedir   # 只打目录版
 打包脚本做的事：PyInstaller 单文件/目录模式 + 把 `data/book.pkl`、`data/params.json`、
 `引擎/Duffish3/*.exe`、`*.nnue` 一起塞进包内（包内目录名统一为 `data/`、`engine/`，避开中文路径）。
 
-跑完整协议测试（35 项，含握手、走子合法性、infinite/stop、ponder、将死回 0000、
-80 手连下、垃圾命令容错、协议纯净度、无残留进程、中文路径、无 Python 依赖等）：
+跑完整协议测试（45 项，含握手、走子合法性、infinite/stop、ponder、将死回 0000、
+80 手连下、垃圾命令容错、协议纯净度、时间控制、无残留进程、中文路径、无 Python 依赖等）：
 
 ```bash
 python tools/test_engine.py                                  # 测单文件 exe
@@ -232,7 +261,7 @@ python tools/test_engine.py --exe dist/HunanSampler/HunanSampler.exe
 python tools/test_engine.py --python                         # 测源码模式
 ```
 
-最近一次结果：单文件 **40/40**、目录版 **40/40**、源码 **38/38**。
+最近一次结果：单文件 **45/45**、目录版 **45/45**、源码 **43/43**。
 
 ---
 
@@ -320,4 +349,10 @@ dist\HunanSampler.exe --diag
 - 搜索全部改为可中断的工作线程：深度调高后 GUI 发 `stop` 能立刻生效，不再等整段算完。
 - 新增日志与 `--diag`，见上。
 
+### 9.5 v1.3 相对 v1.2 的改动
 
+- **时间控制真正生效**：`movetime` / `wtime btime` 不再被丢弃。A 兜底按预算压深度防超时，B 补齐按预算垫停顿防秒下。
+- 新增选项 `ThinkMax`（默认 2500 ms）：单步停顿上限，设 0 关闭补齐。
+- Depth→耗时标定表用实测值做非对称 EMA 自校准，换机器不用重标。
+- 日志里 `go` 行新增 `budget=` / `target=`，`bestmove` 行同时打出两者，方便核对是否按预算走。
+- 测试从 35 项扩到 45 项，新增 5 项时间控制用例。
