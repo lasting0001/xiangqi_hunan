@@ -140,3 +140,28 @@ p       = softmax(logit)
 3. **先验只覆盖 38.8% 的留出局面**，按 ply 自然衰减：ply 3 为 99.9%，ply 16 为 50.9%，ply 33 之后归零。ply > 32 的位置全靠引擎层。语料翻三倍（东萍 9.98 万局）能把这层覆盖率抬到 ~55%。
 4. **60 回合自然限着未实现**，自对弈靠"重复局面 3 次判和 + 300 手触顶"终止，所以平均 158 手/盘偏长，和棋率 36.5% 偏高。
 5. **候选 support 限定在引擎 top-8**，人类着法落在其外的占 6.3%，这部分 top-1/top-3 必然失手（候选上限 93–94%）。
+
+---
+
+## 9. 许可
+
+本项目（采样器源码、拟合流程、文档）采用 **GNU General Public License v3.0**，全文见 `LICENSE`。
+
+```
+Copyright (C) 2026 lasting0001
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+```
+
+选择 GPL-3.0 的原因：本引擎的核心依赖 `Duffish3`（[lxsgx23/Duffish](https://github.com/lxsgx23/Duffish)）
+本身是 GPL-3.0。打包产物 `dist/HunanSampler.exe` 内嵌了它的二进制与 NNUE 权重，
+按 GPL-3.0 分发组合作品时，整体必须以同一许可证发布，并提供对应源码：
+
+- 本仓库源码：<https://github.com/lasting0001/xiangqi_hunan>
+- Duffish3 源码：<https://github.com/lxsgx23/Duffish>
+
+仓库本身**不含**任何第三方二进制（见 `.gitignore`），只有 Release 附件里才有打包好的 exe。
+
