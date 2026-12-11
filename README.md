@@ -152,7 +152,78 @@ p       = softmax(logit)
 
 ---
 
-## 9. 许可
+## 9. C# 单文件版（v2.0，A 方案）
+
+同一套三层采样逻辑，用 C# 重写到 `cs/`，由系统自带的 `csc.exe` 直接编译成**单个 exe**，
+不需要 Python、不需要 .NET SDK、不需要 MSBuild。
+
+| 项 | Python 版（1.5） | C# 版（2.0） |
+|---|---|---|
+| 运行时依赖 | 无（PyInstaller 打包） | .NET Framework 4.5+（Win10/11 自带 4.8） |
+| 产物 | 14 MB（单文件自解压） | 约 0.9 MB（含内置先验表） |
+| 进程起到 `ucciok` | 约 370 ms | 目标 < 100 ms（无自解压、无解释器启动） |
+| 先验表常驻内存 | dict-of-Counter，约 40–60 MB | 扁平数组，约 1.1 MB |
+| 杀软误报 | 单文件自解压易被判可疑 | 小 exe，风险低 |
+
+引擎仍是 Duffish3 子进程（A 方案：`engine/` 放 exe 同级），棋力完全一致。
+想要"引擎也塞进 exe"的 B 方案，把两个文件用 `/resource:` 打进去即可，
+`Win.ExtractEmbeddedEngine()` 会在首次运行时解到 `%LOCALAPPDATA%\HunanSampler\` 并复用缓存
+（这一点比 PyInstaller 强：后者每次启动都重解一遍）。
+
+### 9.1 构建
+
+```bash
+python tools/convert_book.py     # book.pkl -> data/book.bin + data/selftest.txt
+build_cs.bat                     # csc.exe 一次编译 -> dist_cs\HunanSampler.exe
+```
+
+`build_cs.bat` 自己找 `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`
+（找不到退 32 位 Framework），显式 `/codepage:65001`，把先验表与自检数据用 `/resource:` 嵌进去。
+
+**注意**：自带 csc 只支持 C# 5，不能写 `$"..."`、`?.`、`nameof`、表达式体成员、元组、`out var`。
+`tools/lint_cs5.py` 会在提交前拦下这类语法。
+
+### 9.2 验证
+
+```bash
+dist_cs\HunanSampler.exe --selftest                            # 黄金数据对拍
+python tools\test_engine.py --exe dist_cs\HunanSampler.exe     # 50 项协议测试
+python tools\lint_cs5.py --all                                 # C# 5 语法守卫
+```
+
+`--selftest` 比对的是 Python 侧生成的期望值（`data/selftest.txt`）：
+Zobrist 表首尾与 side、53 个局面的哈希与合法着列表、34 个局面的先验表计数。
+不需要引擎，纯逻辑对拍，用来证明"移植没有走样"——尤其是 Zobrist：
+MT19937 只要错一位，先验表就会**静默全部查不中**，不会报错。
+
+### 9.3 目录
+
+```
+cs/
+  Board.cs    棋盘：FEN/UCI/合法性/Zobrist（含 MT19937 移植）
+  Engine.cs   Duffish3 封装：常驻进程 + 读线程 + 超时重拉 + MultiPV 解析
+  Book.cs     先验表：排序键 + 偏移 + 平行数组，二分查找
+  Params.cs   分桶参数（内置默认值，可被 data/params.json 覆盖）
+  Sampler.cs  协议状态机 / 时间控制 / 重复禁令 / 历史续接
+  Stdio.cs    stdin 编码嗅探 + stdout 严格协议流
+  Win.cs      路径解析 + Job Object + 内置资源解包
+  Util.cs     单调时钟 + 运行日志
+  Program.cs  入口 / --version / --diag / --selftest
+build_cs.bat  一键编译
+tools/convert_book.py  先验表转二进制 + 生成黄金自检数据
+tools/lint_cs5.py      C# 5 语法守卫
+```
+
+### 9.4 移植时顺带修掉的一个 bug
+
+用独立实现（"走完之后枚举对方所有伪合法着，看能否吃到将"）对拍了 300 个局面 / 11,890 个合法着，
+发现 `xq/board.py` 的 `attacked()` 里兵/卒攻击方向反了：红兵正将黑将时 `in_check` 返回 False。
+后果是"合法着过滤"漏掉兵的将军，可能走出送将着。已在 main 上修正
+（`python-runtime` 分支保留原行为，便于对照）。
+
+---
+
+## 10. 许可
 
 本项目（采样器源码、拟合流程、文档）采用 **GNU General Public License v3.0**，全文见 `LICENSE`。
 

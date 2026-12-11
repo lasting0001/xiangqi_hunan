@@ -1,0 +1,423 @@
+// Duffish3 UCI 封装：常驻进程 + 读线程 + 超时重拉 + MultiPV 解析。
+// 对应 xq/uci.py。
+//
+// 教训（照抄 Python 版的结论）：
+//   * 绝不为每次调用起进程（Windows 下 CreateProcess + 10.7MB NNUE 加载 300-600ms）
+//   * 常驻进程，靠 isready/readyok 做同步屏障
+//   * 管道读必须带超时，否则引擎卡死会拖死整个批处理
+
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Text;
+using System.Threading;
+
+namespace Hunan
+{
+    internal sealed class EngineError : Exception
+    {
+        public EngineError(string msg) : base(msg)
+        {
+        }
+    }
+
+    /// <summary>可跨线程置位的取消标志（对应 Python 的 threading.Event）。</summary>
+    internal sealed class Canceller
+    {
+        private volatile bool flag;
+
+        public bool IsSet
+        {
+            get { return flag; }
+        }
+
+        public void Set()
+        {
+            flag = true;
+        }
+    }
+
+    internal sealed class Candidate
+    {
+        public int Rank;
+        public string Move;
+        public int? Cp;
+        public int? Mate;
+        public int Depth;
+    }
+
+    internal sealed class Engine : IDisposable
+    {
+        private const string Eof = "\u0000EOF\u0000";
+
+        public string Exe;
+        public string Cwd;
+        public int HashMb;
+        public int Threads;
+        public double Timeout;
+        public int Multipv;
+        public int Calls;
+
+        private int wantMpv;
+        private Process proc;
+        private BlockingCollection<string> queue;
+        private Thread reader;
+
+        public Engine(string exe, string cwd, int hashMb, int threads, int multipv, double timeout)
+        {
+            Exe = exe;
+            Cwd = cwd;
+            HashMb = hashMb;
+            Threads = threads;
+            Timeout = timeout;
+            wantMpv = multipv;
+            Multipv = 0;
+            Start(multipv);
+        }
+
+        // ---------------- 生命周期 ----------------
+        private void Start(int multipv)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo();
+            psi.FileName = Exe;
+            psi.WorkingDirectory = Cwd;
+            psi.UseShellExecute = false;
+            psi.CreateNoWindow = true;
+            psi.RedirectStandardInput = true;
+            psi.RedirectStandardOutput = true;
+            psi.RedirectStandardError = true;
+            psi.StandardOutputEncoding = Encoding.UTF8;
+
+            proc = Process.Start(psi);
+            if (proc == null) throw new EngineError("cannot start engine: " + Exe);
+
+            try
+            {
+                Win.AttachToJob(proc);
+            }
+            catch (Exception)
+            {
+            }
+
+            queue = new BlockingCollection<string>();
+            reader = new Thread(Pump);
+            reader.IsBackground = true;
+            reader.Name = "engine-reader";
+            reader.Start();
+
+            // stderr 必须有人读，否则管道写满会把引擎卡死（Python 版用 DEVNULL 达到同样效果）
+            Thread errReader = new Thread(DrainStderr);
+            errReader.IsBackground = true;
+            errReader.Name = "engine-stderr";
+            errReader.Start();
+
+            Send("uci");
+            Expect("uciok");
+            Send("setoption name Hash value " + HashMb);
+            Send("setoption name Threads value " + Threads);
+            SetMultipv(multipv);
+            Send("setoption name usemillisec value true");
+            Sync();
+
+            // 冒烟：一条深度 4 的搜索，确认 NNUE 正常
+            List<Candidate> r = Analyse(Board.StartFen, 4, 1, null, null);
+            if (r.Count == 0) throw new EngineError("engine smoke test failed");
+        }
+
+        private void Pump()
+        {
+            try
+            {
+                string line;
+                while ((line = proc.StandardOutput.ReadLine()) != null)
+                {
+                    queue.Add(line);
+                }
+            }
+            catch (Exception)
+            {
+            }
+            try
+            {
+                queue.Add(Eof);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        private void DrainStderr()
+        {
+            try
+            {
+                while (proc.StandardError.ReadLine() != null)
+                {
+                }
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        public void Close()
+        {
+            try
+            {
+                Send("quit");
+                proc.WaitForExit(2000);
+            }
+            catch (Exception)
+            {
+            }
+            try
+            {
+                proc.Kill();
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        public void Dispose()
+        {
+            Close();
+        }
+
+        public void Restart()
+        {
+            try
+            {
+                proc.Kill();
+            }
+            catch (Exception)
+            {
+            }
+            Start(wantMpv);
+        }
+
+        public void RestartWith(int? hashMb, int? threads, int? multipv)
+        {
+            if (hashMb.HasValue) HashMb = hashMb.Value;
+            if (threads.HasValue) Threads = threads.Value;
+            if (multipv.HasValue)
+            {
+                wantMpv = multipv.Value;
+                Multipv = 0;
+            }
+            Restart();
+        }
+
+        // ---------------- 底层收发 ----------------
+        private void Send(string cmd)
+        {
+            if (proc.HasExited) throw new EngineError("engine died");
+            proc.StandardInput.Write(cmd + "\n");
+            proc.StandardInput.Flush();
+        }
+
+        private string ReadLine(double deadlineMs, int pollMs)
+        {
+            while (true)
+            {
+                double remain = deadlineMs - Clock.NowMs();
+                if (remain <= 0) throw new TimeoutException("engine read timeout");
+                int wait = (int)Math.Min(remain, pollMs);
+                if (wait < 1) wait = 1;
+                string line;
+                if (queue.TryTake(out line, wait))
+                {
+                    if (line == Eof) throw new EngineError("engine closed pipe");
+                    return line;
+                }
+            }
+        }
+
+        private void Expect(string token)
+        {
+            Expect(token, Clock.NowMs() + Timeout * 1000.0);
+        }
+
+        private void Expect(string token, double deadlineMs)
+        {
+            while (true)
+            {
+                string line = ReadLine(deadlineMs, 1000);
+                if (line.StartsWith(token)) return;
+            }
+        }
+
+        public void Sync()
+        {
+            Send("isready");
+            double t = Timeout > 60.0 ? Timeout : 60.0;
+            Expect("readyok", Clock.NowMs() + t * 1000.0);
+        }
+
+        private void SetMultipv(int k)
+        {
+            if (Multipv == k) return;
+            Send("setoption name MultiPV value " + k);
+            Multipv = k;
+        }
+
+        public void NewGame()
+        {
+            Send("ucinewgame");
+            Sync();
+        }
+
+        // ---------------- 分析 ----------------
+        /// <summary>
+        /// 返回按引擎排名排序的候选。canceller 置位后会向引擎发 stop，
+        /// 用当前已有候选尽快收尾；searchmoves 限定根节点候选集合（用于重复禁令重搜）。
+        /// </summary>
+        public List<Candidate> Analyse(string fen, int depth, int multipv, Canceller canceller,
+                                       List<string> searchmoves)
+        {
+            SetMultipv(multipv);
+            Send("position fen " + fen);
+            string go = "go depth " + depth;
+            if (searchmoves != null && searchmoves.Count > 0)
+            {
+                go += " searchmoves " + string.Join(" ", searchmoves.ToArray());
+            }
+            Send(go);
+
+            double deadline = Clock.NowMs() + Timeout * 1000.0;
+            Dictionary<int, Candidate> best = new Dictionary<int, Candidate>();
+            bool stopped = false;
+
+            while (true)
+            {
+                if (canceller != null && canceller.IsSet && !stopped)
+                {
+                    stopped = true;
+                    try
+                    {
+                        Send("stop");
+                    }
+                    catch (Exception)
+                    {
+                    }
+                    deadline = Clock.NowMs() + 5000.0;
+                }
+                string line;
+                try
+                {
+                    line = ReadLine(deadline, canceller != null ? 20 : 1000);
+                }
+                catch (TimeoutException)
+                {
+                    if (stopped)
+                    {
+                        // 引擎没回 bestmove：重启一条干净管道，防止污染下一次分析
+                        Restart();
+                        break;
+                    }
+                    throw;
+                }
+                if (line.StartsWith("bestmove")) break;
+                if (line.IndexOf(" score ", StringComparison.Ordinal) < 0) continue;
+                if (line.IndexOf(" pv ", StringComparison.Ordinal) < 0) continue;
+                Candidate c = ParseInfo(line);
+                if (c != null) best[c.Rank] = c;
+            }
+
+            Calls++;
+            List<int> ranks = new List<int>(best.Keys);
+            ranks.Sort();
+            List<Candidate> res = new List<Candidate>(ranks.Count);
+            for (int i = 0; i < ranks.Count; i++) res.Add(best[ranks[i]]);
+            return res;
+        }
+
+        public string BestMove(string fen, int depth)
+        {
+            List<Candidate> r = Analyse(fen, depth, 1, null, null);
+            return r.Count > 0 ? r[0].Move : null;
+        }
+
+        private static Candidate ParseInfo(string line)
+        {
+            string[] tok = line.Split(' ');
+            int mpv = 1;
+            int? cp = null;
+            int? mate = null;
+            int d = 0;
+            int i = 1;
+            while (i < tok.Length)
+            {
+                string t = tok[i];
+                if (t == "depth")
+                {
+                    if (i + 1 >= tok.Length) return null;
+                    int v;
+                    if (!int.TryParse(tok[i + 1], out v)) return null;
+                    d = v;
+                    i += 2;
+                }
+                else if (t == "multipv")
+                {
+                    if (i + 1 >= tok.Length) return null;
+                    int v;
+                    if (!int.TryParse(tok[i + 1], out v)) return null;
+                    mpv = v;
+                    i += 2;
+                }
+                else if (t == "score")
+                {
+                    if (i + 1 >= tok.Length) return null;
+                    if (tok[i + 1] == "cp")
+                    {
+                        if (i + 2 >= tok.Length) return null;
+                        int v;
+                        if (!int.TryParse(tok[i + 2], out v)) return null;
+                        cp = v;
+                        i += 3;
+                    }
+                    else if (tok[i + 1] == "mate")
+                    {
+                        if (i + 2 >= tok.Length) return null;
+                        int v;
+                        if (!int.TryParse(tok[i + 2], out v)) return null;
+                        mate = v;
+                        i += 3;
+                    }
+                    else
+                    {
+                        i += 2;
+                    }
+                }
+                else if (t == "pv")
+                {
+                    if (i + 1 >= tok.Length) return null;
+                    Candidate c = new Candidate();
+                    c.Rank = mpv;
+                    c.Move = tok[i + 1];
+                    c.Cp = cp;
+                    c.Mate = mate;
+                    c.Depth = d;
+                    return c;
+                }
+                else
+                {
+                    i += 1;
+                }
+            }
+            return null;
+        }
+
+        /// <summary>把 mate 分压到 cp 尺度，保持单调且不与普通分混淆。</summary>
+        public static int ScoreToCp(Candidate c)
+        {
+            if (c == null) return -10000;
+            if (c.Mate.HasValue)
+            {
+                int m = c.Mate.Value;
+                return m > 0 ? 9000 - Math.Abs(m) * 10 : -9000 + Math.Abs(m) * 10;
+            }
+            return c.Cp.HasValue ? c.Cp.Value : 0;
+        }
+    }
+}

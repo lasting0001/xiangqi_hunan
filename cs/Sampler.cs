@@ -1,0 +1,1317 @@
+// 三层采样器 + UCI/UCCI 协议壳。对应 xq/uci_engine.py。
+//
+// 设计要点（与 Python 版一致）：
+//   * stdout 只允许协议行，任何调试信息走 stderr 与日志文件
+//   * 握手不等初始化：重活丢后台线程，isready 最多等 1.5s
+//   * 任何异常都要退化成一个合法 bestmove，绝不能让 GUI 等死
+//   * 搜索跑在工作线程，stop / position 能立刻生效
+
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.Threading;
+
+namespace Hunan
+{
+    internal sealed class OptionDef
+    {
+        public string Name;
+        public string Type;
+        public string Def;
+        public int Min;
+        public int Max;
+        public bool Ranged;
+
+        public OptionDef(string name, string type, string def, int min, int max, bool ranged)
+        {
+            Name = name;
+            Type = type;
+            Def = def;
+            Min = min;
+            Max = max;
+            Ranged = ranged;
+        }
+    }
+
+    internal sealed class SampleResult
+    {
+        public string Move;
+        public int Cp;
+        public int? Mate;
+        public double P;
+    }
+
+    internal sealed class Sampler
+    {
+        public const string Name = "Hunan Sampler";
+        public const string Version = "2.0";
+        public const string Author = "xiangqi_hunan";
+
+        // 握手必须在 GUI 的超时窗口内回，所以重活全部丢到后台线程
+        private const int HandshakeDeadlineMs = 500;
+        private const int ReadyWaitMs = 1500;
+
+        private const int MinDepth = 4;
+        private const double BudgetSafety = 0.9;
+        private const int ThinkMinMs = 100;
+        private const int ThinkMaxMs = 30000;
+        private const int MaxDeltaCp = 300;
+        private const int MaxMateDelta = 1500;
+
+        private static readonly int[] DepthTable = new int[]
+        {
+            2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16
+        };
+
+        private static readonly double[] CostTable = new double[]
+        {
+            1, 3, 6, 10, 20, 45, 100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600
+        };
+
+        public static readonly OptionDef[] OptionDefs = new OptionDef[]
+        {
+            new OptionDef("Hash", "spin", "64", 1, 4096, true),
+            new OptionDef("Threads", "spin", "1", 1, 32, true),
+            new OptionDef("Depth", "spin", "6", 2, 16, true),
+            new OptionDef("MultiPV", "spin", "8", 2, 24, true),
+            new OptionDef("Level", "spin", "2", 1, 3, true),
+            new OptionDef("Temperature", "spin", "100", 10, 1000, true),
+            new OptionDef("BookWeight", "spin", "-1", -1, 100, true),
+            new OptionDef("BookEnabled", "check", "true", 0, 0, false),
+            new OptionDef("BookFile", "string", "auto", 0, 0, false),
+            new OptionDef("RepeatBan", "spin", "3", 0, 20, true),
+            new OptionDef("ThinkRandomMin", "spin", "0", -30000, 30000, true),
+            new OptionDef("ThinkRandMax", "spin", "0", -30000, 30000, true),
+            new OptionDef("Seed", "spin", "0", 0, 999999, true)
+        };
+
+        private static readonly Dictionary<string, string> OptCanon = BuildCanon();
+
+        private static Dictionary<string, string> BuildCanon()
+        {
+            Dictionary<string, string> d = new Dictionary<string, string>();
+            for (int i = 0; i < OptionDefs.Length; i++)
+            {
+                d[OptionDefs[i].Name.ToLowerInvariant()] = OptionDefs[i].Name;
+            }
+            return d;
+        }
+
+        public Dictionary<string, object> Opt;
+        public Dictionary<string, BucketParams> Buckets;
+        public Hunan.Book Prior;
+        public Random Rng;
+        public Random PadRng;
+        public Dictionary<int, double> Cost;
+        public List<string> Banned;
+        public Board Pos;
+        public Board AfterMy;
+        public Engine Eng;
+        public readonly object EngLock = new object();
+        public readonly ManualResetEventSlim Ready = new ManualResetEventSlim(false);
+        public Thread SearchThread;
+        public volatile bool StopFlag;
+        public Canceller Cancel;
+        public string Pending;
+        public int Gen;
+        public bool OptDirty;
+
+        public Sampler()
+        {
+            Opt = new Dictionary<string, object>();
+            for (int i = 0; i < OptionDefs.Length; i++)
+            {
+                OptionDef d = OptionDefs[i];
+                if (d.Type == "check") Opt[d.Name] = d.Def == "true";
+                else if (d.Type == "string") Opt[d.Name] = d.Def;
+                else Opt[d.Name] = int.Parse(d.Def, CultureInfo.InvariantCulture);
+            }
+            Rng = new Random();
+            PadRng = new Random();
+            Cost = new Dictionary<int, double>();
+            for (int i = 0; i < DepthTable.Length; i++) Cost[DepthTable[i]] = CostTable[i];
+            Banned = new List<string>();
+            Pos = Board.Start();
+            AfterMy = null;
+            Cancel = new Canceller();
+            StopFlag = true;
+            Buckets = ParamSet.Defaults();
+            Prior = new Hunan.Book();
+        }
+
+        // ---------- 选项读取 ----------
+        private int OptInt(string name)
+        {
+            object v;
+            if (Opt.TryGetValue(name, out v))
+            {
+                if (v is int) return (int)v;
+                int i;
+                if (v != null && int.TryParse(Convert.ToString(v, CultureInfo.InvariantCulture), out i)) return i;
+            }
+            return 0;
+        }
+
+        private bool OptBool(string name)
+        {
+            object v;
+            if (Opt.TryGetValue(name, out v))
+            {
+                if (v is bool) return (bool)v;
+                string s = Convert.ToString(v, CultureInfo.InvariantCulture);
+                return s != null && (s.ToLowerInvariant() == "true" || s == "1");
+            }
+            return false;
+        }
+
+        private string OptStr(string name)
+        {
+            object v;
+            if (Opt.TryGetValue(name, out v)) return v == null ? "" : Convert.ToString(v, CultureInfo.InvariantCulture);
+            return "";
+        }
+
+        // ---------- 初始化（后台线程，握手不等它） ----------
+        public void StartInit()
+        {
+            Thread t = new Thread(InitHeavy);
+            t.IsBackground = true;
+            t.Name = "init";
+            t.Start();
+        }
+
+        private void InitHeavy()
+        {
+            double tAll = Clock.NowMs();
+            try
+            {
+                double t = Clock.NowMs();
+                LoadParams();
+                Log.Write("init 参数 " + F0(Clock.NowMs() - t) + "ms");
+                t = Clock.NowMs();
+                LoadBook("auto");
+                Log.Write("init 先验表 " + F0(Clock.NowMs() - t) + "ms（" + Prior.States + " 局面）");
+                t = Clock.NowMs();
+                StartEngine();
+                Log.Write("init 引擎 " + F0(Clock.NowMs() - t) + "ms");
+                SyncEngineOptions();
+            }
+            catch (Exception e)
+            {
+                Log.Write("init 异常 " + e.GetType().Name + ": " + e.Message);
+                Stdio.Err("[hunan] 初始化异常: " + e.Message);
+            }
+            finally
+            {
+                Ready.Set();
+                Log.Write("init 完成 total=" + F0(Clock.NowMs() - tAll) + "ms");
+                Stdio.Err("[hunan] 初始化完成 " + F0(Clock.NowMs() - tAll) + "ms");
+            }
+        }
+
+        private void SyncEngineOptions()
+        {
+            Engine eng = Eng;
+            if (eng == null) return;
+            try
+            {
+                int wantHash = OptInt("Hash");
+                int wantThreads = OptInt("Threads");
+                if (wantHash != eng.HashMb || wantThreads != eng.Threads)
+                {
+                    Log.Write("init 后补重启引擎 Hash=" + wantHash + " Threads=" + wantThreads);
+                    eng.RestartWith(wantHash, wantThreads, null);
+                }
+            }
+            catch (Exception e)
+            {
+                Stdio.Err("[hunan] 引擎重启失败: " + e.Message);
+            }
+        }
+
+        public bool EnsureReady(double timeoutSec, bool quiet)
+        {
+            if (Ready.IsSet) return true;
+            double t = Clock.NowMs();
+            bool ok = Ready.Wait(TimeSpan.FromSeconds(timeoutSec));
+            Log.Write("等待初始化 " + F0(Clock.NowMs() - t) + "ms ok=" + ok);
+            if (!ok && !quiet) Stdio.Err("[hunan] 初始化超时，退化成合法随机着");
+            return ok;
+        }
+
+        public void CmdIsReady()
+        {
+            double t = Clock.NowMs();
+            bool ok = EnsureReady(ReadyWaitMs / 1000.0, true);
+            Stdio.Out("readyok");
+            double waited = Clock.NowMs() - t;
+            if (!ok)
+            {
+                Log.Write("isready 等满 " + ReadyWaitMs + "ms 仍未就绪，先回 readyok");
+                Stdio.Err("[hunan] isready 等满 " + ReadyWaitMs + "ms 仍未就绪，后续首步会慢");
+            }
+            else if (waited > 300)
+            {
+                Log.Write("isready 因初始化等待 " + F0(waited) + "ms");
+                Stdio.Err("[hunan] isready 等待初始化 " + F0(waited) + "ms");
+            }
+        }
+
+        // ---------- 资源 ----------
+        public void LoadParams()
+        {
+            string dir = Win.DataDir();
+            string p = System.IO.Path.Combine(dir, "params.json");
+            if (!System.IO.File.Exists(p))
+            {
+                Log.Write("参数文件不存在（" + p + "），用内置默认值");
+                return;
+            }
+            try
+            {
+                string json = System.IO.File.ReadAllText(p, System.Text.Encoding.UTF8);
+                Dictionary<string, BucketParams> d = ParamSet.Parse(json);
+                if (d != null && d.Count > 0)
+                {
+                    Buckets = d;
+                    Log.Write("参数载入 " + p);
+                }
+            }
+            catch (Exception e)
+            {
+                Stdio.Err("[hunan] params.json 解析失败，用内置默认值: " + e.Message);
+            }
+        }
+
+        public void LoadBook(string path)
+        {
+            if (!OptBool("BookEnabled"))
+            {
+                Prior = new Hunan.Book();
+                return;
+            }
+            try
+            {
+                Prior = Hunan.Book.Load(path);
+                if (Prior.Loaded) Stdio.Err("[hunan] 先验表载入 " + Prior.States + " 个局面（" + Prior.Source + "）");
+                else Stdio.Err("[hunan] 先验表不可用，先验层关闭");
+            }
+            catch (Exception e)
+            {
+                Stdio.Err("[hunan] 先验表载入失败: " + e.Message);
+                Prior = new Hunan.Book();
+            }
+        }
+
+        public void StartEngine()
+        {
+            string exe = Win.EngineExe();
+            if (string.IsNullOrEmpty(exe) || !System.IO.File.Exists(exe))
+            {
+                Stdio.Err("[hunan] 找不到引擎 Duffish3（只能下合法但很弱的随机着）");
+                Stdio.Err("[hunan] 把 engine\\Duffish3_bmi2.exe 放在 exe 同级，或设 XIANGQI_ENGINE_EXE");
+                lock (EngLock) { Eng = null; }
+                return;
+            }
+            try
+            {
+                Stdio.Err("[hunan] 引擎 " + exe);
+                double t = Clock.NowMs();
+                string cwd = System.IO.Path.GetDirectoryName(exe);
+                Engine eng = new Engine(exe, cwd, OptInt("Hash"), OptInt("Threads"),
+                                        OptInt("MultiPV"), 60.0);
+                lock (EngLock) { Eng = eng; }
+                Log.Write("引擎就绪 " + F0(Clock.NowMs() - t) + "ms");
+            }
+            catch (Exception e)
+            {
+                Stdio.Err("[hunan] 引擎启动失败: " + e.Message + "（只能下合法但很弱的随机着）");
+                lock (EngLock) { Eng = null; }
+            }
+        }
+
+        public string CurrentBucket()
+        {
+            int lv = OptInt("Level");
+            if (lv == 3) return "t1";
+            if (lv == 1) return "t3";
+            return "t2";
+        }
+
+        public void CurrentParams(out string bucket, out double T, out double wb, out double tau)
+        {
+            bucket = CurrentBucket();
+            BucketParams p;
+            if (!Buckets.TryGetValue(bucket, out p))
+            {
+                p = new BucketParams();
+                p.T = 1.0;
+                p.Wb = 0.5;
+                p.Tau = 100.0;
+            }
+            double g = OptInt("Temperature") / 100.0;
+            T = p.T * g;
+            int bw = OptInt("BookWeight");
+            wb = bw < 0 ? p.Wb : bw / 100.0;
+            tau = p.Tau;
+        }
+
+        // ---------- 时间控制 ----------
+        private double EstMs(int depth, int mpv)
+        {
+            double baseMs;
+            if (!Cost.TryGetValue(depth, out baseMs)) baseMs = CostTable[CostTable.Length - 1];
+            double m = mpv / 8.0;
+            if (m < 1.0) m = 1.0;
+            return baseMs * m;
+        }
+
+        /// <summary>把实测耗时回灌进标定表（非对称 EMA：涨得快、落得慢）。</summary>
+        private void NoteCost(int depth, double ms)
+        {
+            if (ms < 0.5) ms = 0.5;
+            if (ms > 60000.0) ms = 60000.0;
+            double old;
+            if (!Cost.TryGetValue(depth, out old))
+            {
+                Cost[depth] = ms;
+                return;
+            }
+            double w = ms > old ? 0.40 : 0.20;
+            double v = old + w * (ms - old);
+            if (v < 0.5) v = 0.5;
+            if (v > 60000.0) v = 60000.0;
+            Cost[depth] = v;
+        }
+
+        private int? MoveBudget(Dictionary<string, int> times)
+        {
+            if (times == null || times.Count == 0) return null;
+            int v;
+            if (times.TryGetValue("movetime", out v)) return Math.Max(1, v);
+            if (times.TryGetValue("time", out v)) return Math.Max(1, v);
+
+            bool red = Pos.Side == Board.Red;
+            string remainKey = red ? "wtime" : "btime";
+            if (!times.TryGetValue(remainKey, out v)) return null;
+            int remain = v;
+            if (remain <= 0) return 1;
+
+            int inc = 0;
+            if (times.TryGetValue(red ? "winc" : "binc", out v) && v > 0) inc = v;
+            int mtg = 0;
+            if (times.TryGetValue("movestogo", out v)) mtg = v;
+            if (mtg <= 0) mtg = remain > 20000 ? 30 : 20;
+
+            double budget = remain / (double)mtg + 0.7 * inc;
+            double cap = remain * (remain > 5000 ? 0.20 : 0.12);
+            if (budget > cap) budget = cap;
+            int r = (int)budget;
+            return Math.Max(5, r);
+        }
+
+        /// <summary>A 兜底：估出来会超预算就一路压低深度。</summary>
+        private int DepthForBudget(int want, int budget)
+        {
+            double lim = budget * BudgetSafety;
+            int mpv = Math.Max(2, OptInt("MultiPV"));
+            int d = want;
+            while (d > MinDepth && EstMs(d, mpv) > lim) d--;
+            return d;
+        }
+
+        /// <summary>B 补齐：目标时长 = 棋软预算 + 随机抖动，再夹进 [100, 30000]。</summary>
+        private double? PadTarget(int? budget)
+        {
+            if (!budget.HasValue) return null;
+            int lo = OptInt("ThinkRandomMin");
+            int hi = OptInt("ThinkRandMax");
+            if (lo > hi)
+            {
+                int tmp = lo;
+                lo = hi;
+                hi = tmp;
+            }
+            int jitter = hi > lo ? PadRng.Next(lo, hi + 1) : lo;
+            double t = budget.Value + jitter;
+            if (t < ThinkMinMs) t = ThinkMinMs;
+            if (t > ThinkMaxMs) t = ThinkMaxMs;
+            return t;
+        }
+
+        private void PadUntil(double t0, double targetMs)
+        {
+            while (!StopFlag)
+            {
+                double left = targetMs - (Clock.NowMs() - t0);
+                if (left <= 0) return;
+                int ms = (int)Math.Min(left, 5.0);
+                if (ms < 1) ms = 1;
+                Thread.Sleep(ms);
+            }
+        }
+
+        // ---------- 协议 ----------
+        public void CmdUci(string proto)
+        {
+            Stdio.Out("id name " + Name + " " + Version);
+            Stdio.Out("id author " + Author);
+            for (int i = 0; i < OptionDefs.Length; i++)
+            {
+                OptionDef d = OptionDefs[i];
+                if (d.Ranged)
+                {
+                    Stdio.Out("option name " + d.Name + " type spin default " + d.Def
+                              + " min " + d.Min + " max " + d.Max);
+                }
+                else
+                {
+                    Stdio.Out("option name " + d.Name + " type " + d.Type + " default " + d.Def);
+                }
+            }
+            Stdio.Out(proto == "uci" ? "uciok" : "ucciok");
+            double el = Clock.NowMs();
+            Log.Write("握手 " + proto + " 回复于 " + F0(el) + "ms（阈值 " + HandshakeDeadlineMs + "ms）");
+            if (el > HandshakeDeadlineMs)
+            {
+                Stdio.Err("[hunan] 握手耗时 " + F0(el) + "ms，若 GUI 判超时请检查杀软或改用目录版");
+            }
+        }
+
+        public void CmdSetOption(string line)
+        {
+            int idx = line.IndexOf("setoption", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return;
+            string body = line.Substring(idx + "setoption".Length).Trim();
+            if (body.Length == 0) return;
+
+            string namePart;
+            string val;
+            int vp = body.IndexOf(" value ", StringComparison.OrdinalIgnoreCase);
+            if (vp >= 0)
+            {
+                namePart = body.Substring(0, vp);
+                val = body.Substring(vp + 7);
+            }
+            else
+            {
+                string[] toks = body.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                List<string> list = new List<string>(toks);
+                if (list.Count > 0 && list[0].ToLowerInvariant() == "name") list.RemoveAt(0);
+                if (list.Count == 0) return;
+                namePart = list[0];
+                list.RemoveAt(0);
+                val = string.Join(" ", list.ToArray());
+            }
+
+            string name = RemoveFirst(namePart, "name").Trim();
+            string canon;
+            if (!OptCanon.TryGetValue(name.ToLowerInvariant(), out canon))
+            {
+                Stdio.Err("[hunan] 未知选项，忽略: " + line);
+                return;
+            }
+            val = val.Trim();
+
+            if (canon == "BookEnabled")
+            {
+                string low = val.ToLowerInvariant();
+                Opt[canon] = (low == "true" || low == "1");
+                LoadBook(OptStr("BookFile"));
+                return;
+            }
+            if (canon == "BookFile")
+            {
+                Opt[canon] = val;
+                LoadBook(val);
+                return;
+            }
+
+            int iv;
+            if (int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out iv)) Opt[canon] = iv;
+            else Opt[canon] = val;
+
+            if (canon == "Hash" || canon == "Threads") ApplyEngineOptions(false);
+            if (canon == "Seed")
+            {
+                int seed = OptInt("Seed");
+                Rng = new Random(seed);
+                PadRng = new Random(seed ^ 0x5EED5EED);
+            }
+        }
+
+        private static string RemoveFirst(string s, string token)
+        {
+            int i = s.IndexOf(token, StringComparison.OrdinalIgnoreCase);
+            if (i < 0) return s;
+            return s.Substring(0, i) + s.Substring(i + token.Length);
+        }
+
+        /// <summary>Hash/Threads 改动需要重拉引擎；初始化未完成时交给 SyncEngineOptions 收尾。</summary>
+        private void ApplyEngineOptions(bool force)
+        {
+            Engine eng;
+            lock (EngLock) { eng = Eng; }
+            if (eng == null) return;
+            Thread t = SearchThread;
+            if (!force && t != null && t.IsAlive)
+            {
+                OptDirty = true;
+                Log.Write("引擎参数变更推迟到下一步棋之前应用");
+                return;
+            }
+            try
+            {
+                eng.RestartWith(OptInt("Hash"), OptInt("Threads"), null);
+                OptDirty = false;
+                Log.Write("引擎重启 Hash=" + OptInt("Hash") + " Threads=" + OptInt("Threads"));
+            }
+            catch (Exception e)
+            {
+                Stdio.Err("[hunan] 引擎重启失败: " + e.Message);
+                StartEngine();
+            }
+        }
+
+        public void CmdPosition(string line)
+        {
+            int idx = line.IndexOf("position", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return;
+            string body = line.Substring(idx + "position".Length).Trim();
+
+            List<string> moves = new List<string>();
+            string head;
+            int mp = body.IndexOf(" moves ", StringComparison.Ordinal);
+            if (mp >= 0)
+            {
+                head = body.Substring(0, mp);
+                string tail = body.Substring(mp + 7);
+                string[] toks = tail.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = 0; i < toks.Length; i++) moves.Add(toks[i]);
+            }
+            else
+            {
+                head = body;
+            }
+            head = head.Trim();
+
+            Board bd;
+            try
+            {
+                if (head.StartsWith("startpos", StringComparison.OrdinalIgnoreCase))
+                {
+                    bd = Board.Start();
+                }
+                else if (head.StartsWith("fen", StringComparison.OrdinalIgnoreCase))
+                {
+                    string fen = head.Substring(3).Trim();
+                    if (fen.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries).Length < 2)
+                    {
+                        fen = (fen + " w - - 0 1").Trim();
+                    }
+                    bd = Board.FromFen(fen);
+                }
+                else if (CountChar(head, '/') == 9)
+                {
+                    // 少数 UCCI 软件直接扔 FEN 不给 fen 关键字
+                    bd = Board.FromFen(head);
+                }
+                else
+                {
+                    bd = Board.Start();
+                }
+            }
+            catch (Exception e)
+            {
+                Stdio.Err("[hunan] position 解析失败: " + e.Message + " | " + line);
+                bd = Board.Start();
+            }
+
+            for (int i = 0; i < moves.Count; i++)
+            {
+                string mv = moves[i].Trim().ToLowerInvariant();
+                if (mv == "0000" || mv == "(none)" || mv == "none" || mv == "null" || mv == "--") continue;
+                if (!Board.IsUciMove(mv))
+                {
+                    Stdio.Err("[hunan] 跳过无法识别的着法: " + mv);
+                    continue;
+                }
+                try
+                {
+                    bd.ApplyUci(mv);
+                }
+                catch (Exception e)
+                {
+                    Stdio.Err("[hunan] 着法 " + mv + " 无法执行（" + e.Message + "），其后着法一并放弃");
+                    break;
+                }
+            }
+
+            bd.History = MergeHistory(bd);
+            Pos = bd;
+        }
+
+        private static int CountChar(string s, char c)
+        {
+            int n = 0;
+            for (int i = 0; i < s.Length; i++) if (s[i] == c) n++;
+            return n;
+        }
+
+        // ---------- 历史重建 ----------
+        /// <summary>
+        /// 把新局面的 hash 链接到已知历史上，尽量不丢重复计数。
+        ///   ① startpos + 全量 moves  -> 从根重建（命中 idx=0）
+        ///   ② fen + 增量 moves       -> 从该 fen 续接
+        ///   ③ 只发当前 fen           -> 反推对面刚走的那一步（AfterMy 一层推断）
+        ///   ④ 悔棋 / 换局            -> 回退截断，或彻底重置
+        /// </summary>
+        private List<ulong> MergeHistory(Board bd)
+        {
+            List<ulong> oldList = Pos != null ? Pos.History : new List<ulong>();
+            List<ulong> newList = bd.History;
+            if (oldList.Count == 0 || newList.Count == 0) return newList;
+
+            for (int i = oldList.Count - 1; i >= 0; i--)
+            {
+                if (oldList[i] == newList[0])
+                {
+                    List<ulong> merged = new List<ulong>(i + newList.Count);
+                    for (int k = 0; k < i; k++) merged.Add(oldList[k]);
+                    for (int k = 0; k < newList.Count; k++) merged.Add(newList[k]);
+                    return merged;
+                }
+            }
+
+            if (newList.Count == 1)
+            {
+                Board[] sources = new Board[] { AfterMy, Pos };
+                for (int s = 0; s < sources.Length; s++)
+                {
+                    if (sources[s] == null) continue;
+                    if (InferMove(sources[s], newList[0]) != null)
+                    {
+                        List<ulong> merged = new List<ulong>(oldList);
+                        merged.Add(newList[0]);
+                        return merged;
+                    }
+                }
+            }
+
+            Log.Write("历史无法续接（旧 " + oldList.Count + " 步），重置为 " + newList.Count + " 步");
+            return newList;
+        }
+
+        /// <summary>在 bd 的所有合法着里，找出走完 hash 等于 targetHash 的那一步。</summary>
+        private static string InferMove(Board bd, ulong targetHash)
+        {
+            try
+            {
+                List<string> moves = bd.GenMoves();
+                for (int i = 0; i < moves.Count; i++)
+                {
+                    Board b = bd.Copy();
+                    b.ApplyUci(moves[i]);
+                    if (b.Hash == targetHash) return moves[i];
+                }
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+            return null;
+        }
+
+        /// <summary>走 mv 之后该局面是第几次出现；达到 n 次即触犯重复禁令。</summary>
+        private bool RepeatBan(Board bd, string mv, int n)
+        {
+            if (n <= 0) return false;
+            try
+            {
+                Board b = bd.Copy();
+                b.ApplyUci(mv);
+                int cnt = 0;
+                for (int i = 0; i < bd.History.Count; i++) if (bd.History[i] == b.Hash) cnt++;
+                return cnt + 1 >= n;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        public void CmdBanMoves(string line)
+        {
+            Banned = new List<string>();
+            string[] toks = line.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 1; i < toks.Length; i++)
+            {
+                string mv = toks[i].ToLowerInvariant();
+                if (Board.IsUciMove(mv)) Banned.Add(mv);
+            }
+        }
+
+        // ---------- 走子 ----------
+        private List<Candidate> ApplyRepeatBan(Board bd, List<Candidate> cands, List<string> legal,
+                                               int depth, Canceller cancel)
+        {
+            int n = OptInt("RepeatBan");
+            if (n <= 0 || cands.Count == 0) return cands;
+
+            List<string> hit = new List<string>();
+            for (int i = 0; i < cands.Count; i++)
+            {
+                if (RepeatBan(bd, cands[i].Move, n)) hit.Add(cands[i].Move);
+            }
+            if (hit.Count == 0) return cands;
+
+            if (!Contains(hit, cands[0].Move))
+            {
+                List<Candidate> rest = new List<Candidate>();
+                for (int i = 0; i < cands.Count; i++)
+                {
+                    if (!Contains(hit, cands[i].Move)) rest.Add(cands[i]);
+                }
+                Log.Write("重复禁令 N=" + n + "：摘掉 " + hit.Count + " 个候选");
+                return rest.Count > 0 ? rest : cands;
+            }
+
+            List<string> allow = new List<string>();
+            List<string> sortedLegal = new List<string>(legal);
+            sortedLegal.Sort(StringComparer.Ordinal);
+            for (int i = 0; i < sortedLegal.Count; i++)
+            {
+                string m = sortedLegal[i];
+                if (Contains(Banned, m)) continue;
+                if (RepeatBan(bd, m, n)) continue;
+                allow.Add(m);
+            }
+            if (allow.Count == 0)
+            {
+                Log.Write("重复禁令 N=" + n + "：无合法变着，按原候选走");
+                return cands;
+            }
+
+            Log.Write("重复禁令 N=" + n + "：首选 " + cands[0].Move + " 被禁，在 " + allow.Count + " 个合法着里重搜");
+            Engine eng;
+            lock (EngLock) { eng = Eng; }
+            if (eng == null) return FilterOut(cands, hit);
+
+            double t2 = Clock.NowMs();
+            List<Candidate> more;
+            try
+            {
+                int mpv = Math.Max(2, Math.Min(allow.Count, OptInt("MultiPV")));
+                more = eng.Analyse(bd.ToFen(), depth, mpv, cancel, allow);
+            }
+            catch (Exception e)
+            {
+                Log.Write("重搜失败 " + e.GetType().Name + "，退化为摘候选");
+                return FilterOut(cands, hit);
+            }
+            NoteCost(depth, Clock.NowMs() - t2);
+
+            List<Candidate> ok = new List<Candidate>();
+            for (int i = 0; i < more.Count; i++)
+            {
+                if (Contains(allow, more[i].Move)) ok.Add(more[i]);
+            }
+            if (ok.Count > 0) return ok;
+            return FilterOut(cands, hit);
+        }
+
+        private static List<Candidate> FilterOut(List<Candidate> cands, List<string> drop)
+        {
+            List<Candidate> res = new List<Candidate>();
+            for (int i = 0; i < cands.Count; i++)
+            {
+                if (!Contains(drop, cands[i].Move)) res.Add(cands[i]);
+            }
+            return res.Count > 0 ? res : cands;
+        }
+
+        private static bool Contains(List<string> list, string s)
+        {
+            for (int i = 0; i < list.Count; i++) if (list[i] == s) return true;
+            return false;
+        }
+
+        /// <summary>三层融合 + 温度采样，返回 (move, cp, mate, p)。mate 为 null 表示普通分。</summary>
+        public SampleResult SampleMove(int depth, Canceller cancel)
+        {
+            EnsureReady(120.0, false);
+            Board bd = Pos;
+            List<string> legalList = bd.GenMoves();
+            List<string> legal = new List<string>(legalList);
+            legal.Sort(StringComparer.Ordinal);
+
+            SampleResult res = new SampleResult();
+            if (legal.Count == 0)
+            {
+                res.Move = null;
+                res.Cp = 0;
+                res.Mate = null;
+                res.P = 0.0;
+                return res;
+            }
+
+            Engine eng;
+            lock (EngLock) { eng = Eng; }
+            if (eng == null)
+            {
+                res.Move = legal[Rng.Next(legal.Count)];
+                res.Cp = 0;
+                res.Mate = null;
+                res.P = 0.0;
+                return res;
+            }
+
+            double tEng = Clock.NowMs();
+            List<Candidate> cands = eng.Analyse(bd.ToFen(), depth, OptInt("MultiPV"), cancel, null);
+            if (cancel == null || !cancel.IsSet) NoteCost(depth, Clock.NowMs() - tEng);
+
+            List<Candidate> kept = new List<Candidate>();
+            for (int i = 0; i < cands.Count; i++)
+            {
+                if (Contains(legal, cands[i].Move) && !Contains(Banned, cands[i].Move)) kept.Add(cands[i]);
+            }
+            if (kept.Count == 0)
+            {
+                res.Move = legal[Rng.Next(legal.Count)];
+                res.Cp = 0;
+                res.Mate = null;
+                res.P = 0.0;
+                return res;
+            }
+
+            kept = ApplyRepeatBan(bd, kept, legal, depth, cancel);
+            if (kept.Count == 0)
+            {
+                res.Move = legal[Rng.Next(legal.Count)];
+                res.Cp = 0;
+                res.Mate = null;
+                res.P = 0.0;
+                return res;
+            }
+
+            int[] cps = new int[kept.Count];
+            int best = int.MinValue;
+            for (int i = 0; i < kept.Count; i++)
+            {
+                cps[i] = Engine.ScoreToCp(kept[i]);
+                if (cps[i] > best) best = cps[i];
+            }
+
+            int[] deltas = new int[kept.Count];
+            for (int i = 0; i < kept.Count; i++)
+            {
+                int d = best - cps[i];
+                if (d < 0) d = 0;
+                if (d > MaxMateDelta) d = MaxMateDelta;
+                deltas[i] = d;
+            }
+
+            List<int> keep = new List<int>();
+            for (int i = 0; i < deltas.Length; i++)
+            {
+                if (deltas[i] <= MaxDeltaCp) keep.Add(i);
+            }
+            if (keep.Count == 0) keep.Add(0);
+
+            string bucket;
+            double T;
+            double wb;
+            double tau;
+            CurrentParams(out bucket, out T, out wb, out tau);
+            double we = 1.0 - wb;
+
+            int lo = 0;
+            int hi = 0;
+            bool hasBook = false;
+            if (Prior != null && Prior.Loaded) hasBook = Prior.TrySlice(bd.Hash, out lo, out hi);
+            int total = 0;
+            if (hasBook)
+            {
+                for (int i = lo; i < hi; i++) total += Prior.Counts[i];
+            }
+
+            double[] z = new double[keep.Count];
+            for (int k = 0; k < keep.Count; k++)
+            {
+                int idx = keep[k];
+                if (hasBook)
+                {
+                    int c = 0;
+                    int mvId = Hunan.Book.MoveId(kept[idx].Move);
+                    for (int i = lo; i < hi; i++)
+                    {
+                        if (Prior.Moves[i] == mvId)
+                        {
+                            c = Prior.Counts[i];
+                            break;
+                        }
+                    }
+                    double lb = Math.Log((c + 1.0) / (total + 1.0 * keep.Count));
+                    z[k] = (wb * lb - (we / tau) * deltas[idx]) / T;
+                }
+                else
+                {
+                    z[k] = (-(we / tau) * deltas[idx]) / T;
+                }
+            }
+
+            double m = z[0];
+            for (int i = 1; i < z.Length; i++) if (z[i] > m) m = z[i];
+            double s = 0.0;
+            double[] ex = new double[z.Length];
+            for (int i = 0; i < z.Length; i++)
+            {
+                ex[i] = Math.Exp(z[i] - m);
+                s += ex[i];
+            }
+            double[] pr = new double[z.Length];
+            for (int i = 0; i < pr.Length; i++) pr[i] = ex[i] / s;
+
+            double x = Rng.NextDouble();
+            double acc = 0.0;
+            int pick = pr.Length - 1;
+            for (int k = 0; k < pr.Length; k++)
+            {
+                acc += pr[k];
+                if (x <= acc)
+                {
+                    pick = k;
+                    break;
+                }
+            }
+
+            Candidate chosen = kept[keep[pick]];
+            res.Move = chosen.Move;
+            res.Cp = chosen.Cp.HasValue ? chosen.Cp.Value : 0;
+            res.Mate = chosen.Mate;
+            res.P = pr[pick];
+            return res;
+        }
+
+        public void CmdGo(string line)
+        {
+            double tGo = Clock.NowMs();
+            string[] toks = line.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+
+            int depth = OptInt("Depth");
+            string waitMode = null;
+            Dictionary<string, int> times = new Dictionary<string, int>();
+            bool explicitDepth = false;
+
+            int i = 1;
+            while (i < toks.Length)
+            {
+                string t = toks[i];
+                if (t == "depth" && i + 1 < toks.Length)
+                {
+                    int v;
+                    if (int.TryParse(toks[i + 1], out v))
+                    {
+                        if (v < 2) v = 2;
+                        if (v > 16) v = 16;
+                        depth = v;
+                        explicitDepth = true;
+                    }
+                    i += 2;
+                }
+                else if (t == "infinite" || t == "ponder")
+                {
+                    waitMode = t;
+                    i += 1;
+                }
+                else if (t == "movetime" || t == "wtime" || t == "btime" || t == "winc"
+                         || t == "binc" || t == "time" || t == "nodes" || t == "mate"
+                         || t == "movestogo")
+                {
+                    if (i + 1 < toks.Length)
+                    {
+                        double dv;
+                        int iv;
+                        if (int.TryParse(toks[i + 1], out iv)) times[t] = iv;
+                        else if (double.TryParse(toks[i + 1], NumberStyles.Float, CultureInfo.InvariantCulture, out dv))
+                        {
+                            times[t] = (int)dv;
+                        }
+                    }
+                    i += 2;
+                }
+                else
+                {
+                    i += 1;
+                }
+            }
+
+            int? budget = (explicitDepth || waitMode != null) ? (int?)null : MoveBudget(times);
+            if (budget.HasValue)
+            {
+                int fit = DepthForBudget(depth, budget.Value);
+                if (fit < depth)
+                {
+                    Log.Write("预算 " + budget.Value + "ms 装不下 depth " + depth
+                              + "（估 " + F0(EstMs(depth, OptInt("MultiPV"))) + "ms），降到 " + fit);
+                    depth = fit;
+                }
+            }
+            double? target = PadTarget(budget);
+
+            HaltSearch();
+            if (OptDirty) ApplyEngineOptions(true);
+            StopFlag = false;
+            Cancel = new Canceller();
+            Pending = null;
+            int gen = Gen;
+
+            int d = depth;
+            string wm = waitMode;
+            int? bud = budget;
+            double? tgt = target;
+            double t0 = tGo;
+            Thread th = new Thread(delegate()
+            {
+                RunSearch(d, wm, gen, tgt, bud, t0);
+            });
+            th.IsBackground = true;
+            th.Name = "search";
+            SearchThread = th;
+
+            Log.Write("go depth=" + depth + " wait=" + (waitMode == null ? "-" : waitMode)
+                      + " gen=" + gen + " budget=" + (budget.HasValue ? budget.Value.ToString() : "-")
+                      + " target=" + (target.HasValue ? F0(target.Value) : "-"));
+            th.Start();
+        }
+
+        /// <summary>让在途搜索作废并收干净，避免两路搜索交叉吐 bestmove。</summary>
+        private void HaltSearch()
+        {
+            Gen++;
+            StopFlag = true;
+            Cancel.Set();
+            Thread t = SearchThread;
+            if (t != null && t.IsAlive) t.Join(10000);
+            SearchThread = null;
+        }
+
+        private void RunSearch(int depth, string waitMode, int gen, double? target, int? budget, double t0)
+        {
+            Board bd0 = Pos;
+            SampleResult r;
+            try
+            {
+                r = SampleMove(depth, Cancel);
+            }
+            catch (Exception e)
+            {
+                Log.Write("搜索异常 " + e.GetType().Name + ": " + e.Message);
+                Stdio.Err("[hunan] 搜索异常: " + e.Message);
+                r = new SampleResult();
+                List<string> legal = Pos.GenMoves();
+                legal.Sort(StringComparer.Ordinal);
+                r.Move = legal.Count > 0 ? legal[0] : null;
+                r.Cp = 0;
+                r.Mate = null;
+                r.P = 0.0;
+            }
+
+            if (gen != Gen)
+            {
+                Log.Write("搜索 gen=" + gen + " 结果作废（当前 gen=" + Gen + "）");
+                return;
+            }
+
+            if (r.Move == null)
+            {
+                // 被将死/困毙：不管 GUI 发的是 go 还是 go infinite，都必须立刻回
+                AfterMy = null;
+                Stdio.Out("bestmove 0000");
+                return;
+            }
+
+            if (r.Mate.HasValue)
+            {
+                Stdio.Out("info depth " + depth + " score mate " + r.Mate.Value + " pv " + r.Move);
+            }
+            else
+            {
+                Stdio.Out("info depth " + depth + " score cp " + r.Cp + " pv " + r.Move);
+            }
+
+            string b0;
+            double T0;
+            double wb0;
+            double tau0;
+            CurrentParams(out b0, out T0, out wb0, out tau0);
+            Stdio.Out("info string bucket=" + b0
+                      + " T=" + F3(T0)
+                      + " w_b=" + F2(wb0)
+                      + " p=" + F4(r.P)
+                      + " budget=" + (budget.HasValue ? budget.Value.ToString() : "-")
+                      + " target=" + (target.HasValue ? ((int)target.Value).ToString() : "-")
+                      + " hist=" + bd0.History.Count
+                      + " rep=" + OptInt("RepeatBan"));
+
+            if (target.HasValue && waitMode == null)
+            {
+                PadUntil(t0, target.Value);
+                if (gen != Gen)
+                {
+                    Log.Write("补齐期间 gen=" + gen + " 已过期，丢弃 bestmove");
+                    return;
+                }
+            }
+
+            if (waitMode != null)
+            {
+                Pending = r.Move;
+                while (!StopFlag) Thread.Sleep(5);
+                Pending = null;
+                if (gen != Gen)
+                {
+                    Log.Write(waitMode + " gen=" + gen + " 已过期，丢弃 bestmove");
+                    return;
+                }
+            }
+
+            Stdio.Out("bestmove " + r.Move);
+
+            if (object.ReferenceEquals(Pos, bd0))
+            {
+                try
+                {
+                    Board after = bd0.Copy();
+                    after.ApplyUci(r.Move);
+                    AfterMy = after;
+                }
+                catch (Exception)
+                {
+                    AfterMy = null;
+                }
+            }
+            Log.Write("bestmove " + r.Move + " 用时 " + F0(Clock.NowMs() - t0) + "ms depth=" + depth
+                      + " budget=" + (budget.HasValue ? budget.Value.ToString() : "-")
+                      + " target=" + (target.HasValue ? F0(target.Value) : "-"));
+        }
+
+        public void CmdStop()
+        {
+            StopFlag = true;
+            Cancel.Set();
+            Thread t = SearchThread;
+            if (t != null && t.IsAlive) t.Join(10000);
+            SearchThread = null;
+            Pending = null;
+        }
+
+        // ---------- 主循环 ----------
+        public bool Dispatch(string line)
+        {
+            string[] toks = line.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            if (toks.Length == 0) return true;
+            string head = toks[0].ToLowerInvariant();
+
+            if (head == "uci") CmdUci("uci");
+            else if (head == "ucci") CmdUci("ucci");
+            else if (head == "isready") CmdIsReady();
+            else if (head == "ucinewgame")
+            {
+                HaltSearch();
+                Pos = Board.Start();
+                Banned = new List<string>();
+                AfterMy = null;
+                EnsureReady(120.0, false);
+                Engine eng;
+                lock (EngLock) { eng = Eng; }
+                if (eng != null)
+                {
+                    try
+                    {
+                        eng.NewGame();
+                    }
+                    catch (Exception)
+                    {
+                        StartEngine();
+                    }
+                }
+            }
+            else if (head == "setoption") CmdSetOption(line);
+            else if (head == "position")
+            {
+                HaltSearch();
+                CmdPosition(line);
+            }
+            else if (head == "banmoves") CmdBanMoves(line);
+            else if (head == "go") CmdGo(line);
+            else if (head == "stop") CmdStop();
+            else if (head == "ponderhit")
+            {
+                StopFlag = true;
+            }
+            else if (head == "nobestmove" || head == "debug" || head == "register"
+                     || head == "setboard" || head == "eval" || head == "ping")
+            {
+            }
+            else if (head == "quit") return false;
+            return true;
+        }
+
+        public void Loop()
+        {
+            while (true)
+            {
+                string raw;
+                if (!Stdio.TryReadLine(out raw)) break;
+                string line = raw.Trim();
+                if (line.Length == 0) continue;
+                Log.Write(">> " + line);
+                try
+                {
+                    if (!Dispatch(line)) break;
+                }
+                catch (Exception e)
+                {
+                    Log.Write("命令异常 " + e.GetType().Name + ": " + e.Message + " | " + line);
+                    Stdio.Err("[hunan] 命令处理异常: " + e.Message + " | " + line);
+                }
+            }
+
+            HaltSearch();
+            Engine eng;
+            lock (EngLock) { eng = Eng; }
+            if (eng != null)
+            {
+                try
+                {
+                    eng.Close();
+                }
+                catch (Exception)
+                {
+                }
+            }
+        }
+
+        // ---------- 格式化 ----------
+        public static string F0(double v)
+        {
+            return v.ToString("F0", CultureInfo.InvariantCulture);
+        }
+
+        public static string F2(double v)
+        {
+            return v.ToString("F2", CultureInfo.InvariantCulture);
+        }
+
+        public static string F3(double v)
+        {
+            return v.ToString("F3", CultureInfo.InvariantCulture);
+        }
+
+        public static string F4(double v)
+        {
+            return v.ToString("F4", CultureInfo.InvariantCulture);
+        }
+    }
+}

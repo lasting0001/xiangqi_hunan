@@ -21,6 +21,7 @@ Thumbs.db
 
 # 打包产物（含内置第三方引擎，不入库）
 dist/
+dist_cs/
 build/
 
 # 天天象棋同源 Pikafish 标尺引擎（第三方二进制/权重，不入库）
