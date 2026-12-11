@@ -94,13 +94,16 @@ namespace Hunan
 
             proc = Process.Start(psi);
             if (proc == null) throw new EngineError("cannot start engine: " + Exe);
+            Log.Write("engine: spawned pid=" + proc.Id);
 
             try
             {
-                Win.AttachToJob(proc);
+                bool ok = Win.AttachToJob(proc);
+                Log.Write("engine: job " + (ok ? "ok" : "skip"));
             }
-            catch (Exception)
+            catch (Exception e)
             {
+                Log.Write("engine: job fail " + e.GetType().Name);
             }
 
             queue = new BlockingCollection<string>();
@@ -116,6 +119,7 @@ namespace Hunan
             // —— 表现为初始化卡满 60 秒、每个会话都超时（GUI 里就是"引擎未响应"）。
             // 这里改走裸流 + 无 BOM 的 UTF-8，彻底绕开代码页。
             stdinRaw = proc.StandardInput.BaseStream;
+            Log.Write("engine: stdin ready");
 
             // stderr 必须有人读，否则管道写满会把引擎卡死（Python 版用 DEVNULL 达到同样效果）
             Thread errReader = new Thread(DrainStderr);
@@ -124,7 +128,9 @@ namespace Hunan
             errReader.Start();
 
             Send("uci");
+            Log.Write("engine: sent uci");
             Expect("uciok");
+            Log.Write("engine: uciok");
             Send("setoption name Hash value " + HashMb);
             Send("setoption name Threads value " + Threads);
             SetMultipv(multipv);
@@ -138,16 +144,25 @@ namespace Hunan
 
         private void Pump()
         {
+            int n = 0;
             try
             {
                 string line;
                 while ((line = proc.StandardOutput.ReadLine()) != null)
                 {
+                    if (n < 3)
+                    {
+                        // 只记前 3 行：足够判断引擎是否在应答，又不会把日志刷爆
+                        Log.Write("engine-out: " + line);
+                        n++;
+                    }
                     queue.Add(line);
                 }
+                Log.Write("engine-out: EOF");
             }
-            catch (Exception)
+            catch (Exception e)
             {
+                Log.Write("engine-out: 读取异常 " + e.GetType().Name);
             }
             try
             {
@@ -162,8 +177,10 @@ namespace Hunan
         {
             try
             {
-                while (proc.StandardError.ReadLine() != null)
+                string line;
+                while ((line = proc.StandardError.ReadLine()) != null)
                 {
+                    Log.Write("engine-err: " + line);
                 }
             }
             catch (Exception)

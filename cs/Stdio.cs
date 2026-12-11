@@ -24,6 +24,16 @@ namespace Hunan
 
         public static void Init()
         {
+            // 控制台代码页为 65001 时，Console.InputEncoding 是"带 BOM 的 UTF-8"，
+            // .NET 给子进程建 stdin 的 StreamWriter 会用它，可能把 EF BB BF 写进管道。
+            // 引擎收到 BOM 开头的命令会当未知命令、永不回应。这里先钉死成无 BOM 版本。
+            try
+            {
+                Console.InputEncoding = Utf8NoBom;
+            }
+            catch (Exception)
+            {
+            }
             try
             {
                 stdout = Console.OpenStandardOutput();
