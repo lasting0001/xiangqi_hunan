@@ -30,5 +30,6 @@ data/pikafish/
 # 运行日志
 HunanSampler.log*
 
-# 运行日志
-HunanSampler.log*
+# 构建 / 验证日志
+build_cs.log
+verify_cs.log
