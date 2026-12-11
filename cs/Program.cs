@@ -30,11 +30,11 @@ namespace Hunan
                 return Diag();
             }
 
-            Log.SessionHeader(args);
-            Stdio.Err("[hunan] v" + Sampler.Version + " 日志: " + Log.Path);
-
+            // 握手路径必须一尘不染：日志头、路径探测、初始化全部丢到后台线程，
+            // 主线程第一件事就是进协议循环等 uci/ucci。否则慢盘/网络路径/杀软
+            // 会把 "回 ucciok" 拖到 GUI 的加载超时之外（=「引擎未在预期时间内响应」）。
             Sampler sampler = new Sampler();
-            sampler.StartInit();
+            sampler.StartInit(args);
             try
             {
                 sampler.Loop();
@@ -88,7 +88,7 @@ namespace Hunan
             if (s.Eng != null)
             {
                 double t4 = Clock.NowMs();
-                SampleResult r = s.SampleMove(6, null);
+                SampleResult r = s.SampleMove(6, null, 120000, 20000);
                 Stdio.Out("试搜索   " + Pad6(Clock.NowMs() - t4) + " ms  depth 6 -> " + r.Move);
                 try
                 {

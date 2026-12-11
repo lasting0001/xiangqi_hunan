@@ -53,6 +53,11 @@ namespace Hunan
         private const string Eof = "\u0000EOF\u0000";
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
+        /// <summary>引擎启动/同步的硬上限。60 秒太长了：引擎一旦卡住，
+        /// 协议循环虽然不阻塞，但 go 会一直等初始化，GUI 早就判超时了。</summary>
+        private const double StartTimeoutSec = 15.0;
+        private const double SyncTimeoutSec = 15.0;
+
         public string Exe;
         public string Cwd;
         public int HashMb;
@@ -60,6 +65,10 @@ namespace Hunan
         public double Timeout;
         public int Multipv;
         public int Calls;
+
+        /// <summary>最近一次分析里引擎给出的首选着。搜索卡住时 watchdog 拿它兜底，
+        /// 比"随便挑一个合法着"强得多。</summary>
+        public volatile string LastBest;
 
         private int wantMpv;
         private Process proc;
@@ -129,7 +138,7 @@ namespace Hunan
 
             Send("uci");
             Log.Write("engine: sent uci");
-            Expect("uciok");
+            Expect("uciok", Clock.NowMs() + StartTimeoutSec * 1000.0);
             Log.Write("engine: uciok");
             Send("setoption name Hash value " + HashMb);
             Send("setoption name Threads value " + Threads);
@@ -138,7 +147,7 @@ namespace Hunan
             Sync();
 
             // 冒烟：一条深度 4 的搜索，确认 NNUE 正常
-            List<Candidate> r = Analyse(Board.StartFen, 4, 1, null, null);
+            List<Candidate> r = Analyse(Board.StartFen, 4, 1, null, null, 8000.0);
             if (r.Count == 0) throw new EngineError("engine smoke test failed");
         }
 
@@ -264,7 +273,7 @@ namespace Hunan
 
         private void Expect(string token)
         {
-            Expect(token, Clock.NowMs() + Timeout * 1000.0);
+            Expect(token, Clock.NowMs() + StartTimeoutSec * 1000.0);
         }
 
         private void Expect(string token, double deadlineMs)
@@ -279,7 +288,7 @@ namespace Hunan
         public void Sync()
         {
             Send("isready");
-            double t = Timeout > 60.0 ? Timeout : 60.0;
+            double t = Timeout > 0 && Timeout < SyncTimeoutSec ? Timeout : SyncTimeoutSec;
             Expect("readyok", Clock.NowMs() + t * 1000.0);
         }
 
@@ -300,9 +309,11 @@ namespace Hunan
         /// <summary>
         /// 返回按引擎排名排序的候选。canceller 置位后会向引擎发 stop，
         /// 用当前已有候选尽快收尾；searchmoves 限定根节点候选集合（用于重复禁令重搜）。
+        /// deadlineMs &gt; 0 时用它做整段分析的硬上限（从进入本函数算起），
+        /// 避免引擎卡死时静默几十秒——GUI 那点耐心远小于默认的 60 秒。
         /// </summary>
         public List<Candidate> Analyse(string fen, int depth, int multipv, Canceller canceller,
-                                       List<string> searchmoves)
+                                       List<string> searchmoves, double deadlineMs)
         {
             SetMultipv(multipv);
             Send("position fen " + fen);
@@ -313,7 +324,9 @@ namespace Hunan
             }
             Send(go);
 
-            double deadline = Clock.NowMs() + Timeout * 1000.0;
+            double budget = deadlineMs > 0 ? deadlineMs : Timeout * 1000.0;
+            double deadline = Clock.NowMs() + budget;
+            LastBest = null;
             Dictionary<int, Candidate> best = new Dictionary<int, Candidate>();
             bool stopped = false;
 
@@ -329,7 +342,7 @@ namespace Hunan
                     catch (Exception)
                     {
                     }
-                    deadline = Clock.NowMs() + 5000.0;
+                    deadline = Clock.NowMs() + 2000.0;
                 }
                 string line;
                 try
@@ -350,7 +363,11 @@ namespace Hunan
                 if (line.IndexOf(" score ", StringComparison.Ordinal) < 0) continue;
                 if (line.IndexOf(" pv ", StringComparison.Ordinal) < 0) continue;
                 Candidate c = ParseInfo(line);
-                if (c != null) best[c.Rank] = c;
+                if (c != null)
+                {
+                    best[c.Rank] = c;
+                    if (c.Rank == 1) LastBest = c.Move;
+                }
             }
 
             Calls++;
@@ -363,7 +380,7 @@ namespace Hunan
 
         public string BestMove(string fen, int depth)
         {
-            List<Candidate> r = Analyse(fen, depth, 1, null, null);
+            List<Candidate> r = Analyse(fen, depth, 1, null, null, 0);
             return r.Count > 0 ? r[0].Move : null;
         }
 

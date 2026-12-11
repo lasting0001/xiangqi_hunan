@@ -44,12 +44,28 @@ namespace Hunan
     internal sealed class Sampler
     {
         public const string Name = "Hunan Sampler";
-        public const string Version = "2.0";
+        public const string Version = "2.0.1";
         public const string Author = "xiangqi_hunan";
 
         // 握手必须在 GUI 的超时窗口内回，所以重活全部丢到后台线程
         private const int HandshakeDeadlineMs = 500;
-        private const int ReadyWaitMs = 1500;
+
+        // isready 最多为初始化等这么久。原值 1500ms 太贪：GUI 的"加载超时"常见是 1-2 秒，
+        // 慢机器上初始化一旦超过它，GUI 就直接报「引擎未在预期时间内响应」。
+        // 现在宁可先回 readyok，把等待挪到第一步棋（有上限、有兜底）。
+        private const int ReadyWaitMs = 900;
+
+        // go 最多为初始化等这么久（有预算时还会被预算夹住）。等不到就给合法着，绝不让 GUI 干等。
+        private const int GoInitWaitMs = 4000;
+
+        // 让在途搜索退出的上限。超时就放弃 join：结果靠 gen 作废，bestmove 靠 watchdog 兜底。
+        private const int HaltJoinMs = 2000;
+
+        // 单步搜索的硬上限（watchdog 兜底点）= 目标时长 + 这个余量
+        private const int SearchWatchdogSlackMs = 1200;
+
+        // 补齐时提前一点收手：GUI 的计时从"它发出 go"开始算，我们贴着预算回就是踩线。
+        private const int PadGuardMs = 15;
 
         private const int MinDepth = 4;
         private const double BudgetSafety = 0.9;
@@ -116,6 +132,14 @@ namespace Hunan
         public int Gen;
         public bool OptDirty;
 
+        // ---- 兜底设施：保证每条 go 都一定有 bestmove ----
+        // 单步硬截止时刻（Clock.NowMs 绝对值，0 = 不设）；用 long 以便跨线程读写
+        private long searchDeadlineMs;
+        // 已经为哪一代发过 bestmove（每个 gen 只允许一条）
+        private int bestmoveGen = -1;
+        // ucinewgame 提前到达时先记账，等引擎起来再补发
+        private volatile bool pendingNewGame;
+
         public Sampler()
         {
             Opt = new Dictionary<string, object>();
@@ -137,6 +161,12 @@ namespace Hunan
             StopFlag = true;
             Buckets = ParamSet.Defaults();
             Prior = new Hunan.Book();
+
+            // 看门狗：常驻一个 50ms 粒度的线程，专治"搜索卡住 / 引擎不回"导致整步静默。
+            Thread wd = new Thread(Watchdog);
+            wd.IsBackground = true;
+            wd.Name = "watchdog";
+            wd.Start();
         }
 
         // ---------- 选项读取 ----------
@@ -172,19 +202,24 @@ namespace Hunan
         }
 
         // ---------- 初始化（后台线程，握手不等它） ----------
-        public void StartInit()
+        public void StartInit(string[] argv)
         {
-            Thread t = new Thread(InitHeavy);
+            Thread t = new Thread(delegate() { InitHeavy(argv); });
             t.IsBackground = true;
             t.Name = "init";
             t.Start();
         }
 
-        private void InitHeavy()
+        private void InitHeavy(string[] argv)
         {
             double tAll = Clock.NowMs();
             try
             {
+                // 会话头也放这里：它会做路径探测（DataDir/EngineHint），
+                // 慢盘上可能要几百毫秒，绝不能排在 ucciok 前面。
+                Log.SessionHeader(argv);
+                Stdio.Err("[hunan] v" + Version + " 日志: " + Log.Path);
+
                 double t = Clock.NowMs();
                 LoadParams();
                 Log.Write("init 参数 " + F0(Clock.NowMs() - t) + "ms");
@@ -195,6 +230,27 @@ namespace Hunan
                 StartEngine();
                 Log.Write("init 引擎 " + F0(Clock.NowMs() - t) + "ms");
                 SyncEngineOptions();
+
+                // GUI 常常在 ucci 之后立刻发 ucinewgame（那会儿引擎还没起来），
+                // 当时只记了账，现在补上，避免第一步棋吃到上一局的哈希。
+                if (pendingNewGame)
+                {
+                    Engine eng;
+                    lock (EngLock) { eng = Eng; }
+                    if (eng != null)
+                    {
+                        try
+                        {
+                            eng.NewGame();
+                            Log.Write("init 后补发 ucinewgame");
+                        }
+                        catch (Exception e)
+                        {
+                            Log.Write("init 后补发 ucinewgame 失败: " + e.Message);
+                        }
+                    }
+                    pendingNewGame = false;
+                }
             }
             catch (Exception e)
             {
@@ -428,7 +484,11 @@ namespace Hunan
             return d;
         }
 
-        /// <summary>B 补齐：目标时长 = 棋软预算 + 随机抖动，再夹进 [100, 30000]。</summary>
+        /// <summary>
+        /// B 补齐：目标时长 = 棋软预算 + 随机抖动，再夹进 [100, 30000]。
+        /// 另外减去 PadGuardMs：GUI 从"它发出 go"开始计时，我们贴着预算回就是踩线，
+        /// 少这十几毫秒换的是"永远不判超时"。
+        /// </summary>
         private double? PadTarget(int? budget)
         {
             if (!budget.HasValue) return null;
@@ -441,7 +501,7 @@ namespace Hunan
                 hi = tmp;
             }
             int jitter = hi > lo ? PadRng.Next(lo, hi + 1) : lo;
-            double t = budget.Value + jitter;
+            double t = budget.Value + jitter - PadGuardMs;
             if (t < ThinkMinMs) t = ThinkMinMs;
             if (t > ThinkMaxMs) t = ThinkMaxMs;
             return t;
@@ -555,14 +615,18 @@ namespace Hunan
             return s.Substring(0, i) + s.Substring(i + token.Length);
         }
 
-        /// <summary>Hash/Threads 改动需要重拉引擎；初始化未完成时交给 SyncEngineOptions 收尾。</summary>
+        /// <summary>
+        /// Hash/Threads 改动需要重拉引擎（约 400ms）。这条路径只在两个地方跑：
+        ///   force=false（setoption）：只记账，推迟到下一步棋之前，由搜索线程重启——
+        ///     否则 GUI 一改参数，协议循环就被堵半秒，isready 都要排队。
+        ///   force=true（搜索线程里）：真正重启。
+        /// </summary>
         private void ApplyEngineOptions(bool force)
         {
             Engine eng;
             lock (EngLock) { eng = Eng; }
             if (eng == null) return;
-            Thread t = SearchThread;
-            if (!force && t != null && t.IsAlive)
+            if (!force)
             {
                 OptDirty = true;
                 Log.Write("引擎参数变更推迟到下一步棋之前应用");
@@ -761,7 +825,7 @@ namespace Hunan
 
         // ---------- 走子 ----------
         private List<Candidate> ApplyRepeatBan(Board bd, List<Candidate> cands, List<string> legal,
-                                               int depth, Canceller cancel)
+                                               int depth, Canceller cancel, double analyseDeadlineMs)
         {
             int n = OptInt("RepeatBan");
             if (n <= 0 || cands.Count == 0) return cands;
@@ -810,7 +874,7 @@ namespace Hunan
             try
             {
                 int mpv = Math.Max(2, Math.Min(allow.Count, OptInt("MultiPV")));
-                more = eng.Analyse(bd.ToFen(), depth, mpv, cancel, allow);
+                more = eng.Analyse(bd.ToFen(), depth, mpv, cancel, allow, analyseDeadlineMs);
             }
             catch (Exception e)
             {
@@ -844,12 +908,131 @@ namespace Hunan
             return false;
         }
 
-        /// <summary>三层融合 + 温度采样，返回 (move, cp, mate, p)。mate 为 null 表示普通分。</summary>
-        public SampleResult SampleMove(int depth, Canceller cancel)
+        // ---------- 兜底：任何情况下都要有一条 bestmove ----------
+        /// <summary>随便给一个合法着（不追求质量，只追求"有回应"）。</summary>
+        private SampleResult RandomLegal()
         {
-            EnsureReady(120.0, false);
+            SampleResult res = new SampleResult();
+            res.Cp = 0;
+            res.Mate = null;
+            res.P = 0.0;
+            try
+            {
+                List<string> legal = Pos.GenMoves();
+                legal.Sort(StringComparer.Ordinal);
+                res.Move = legal.Count > 0 ? legal[Rng.Next(legal.Count)] : null;
+            }
+            catch (Exception e)
+            {
+                Log.Write("兜底 GenMoves 异常 " + e.GetType().Name + ": " + e.Message);
+                res.Move = null;
+            }
+            return res;
+        }
+
+        /// <summary>
+        /// 兜底着法：优先用引擎已经搜到的最优着（质量最好），
+        /// 其次用排序后的第一个合法着，无着可走回 0000。
+        /// </summary>
+        private string FallbackMove()
+        {
+            try
+            {
+                List<string> legal = Pos.GenMoves();
+                if (legal.Count == 0) return "0000";
+                Engine eng;
+                lock (EngLock) { eng = Eng; }
+                string lb = eng == null ? null : eng.LastBest;
+                if (lb != null)
+                {
+                    for (int i = 0; i < legal.Count; i++)
+                    {
+                        if (legal[i] == lb) return lb;
+                    }
+                }
+                legal.Sort(StringComparer.Ordinal);
+                return legal[0];
+            }
+            catch (Exception e)
+            {
+                Log.Write("兜底着法计算失败 " + e.GetType().Name + ": " + e.Message);
+                return "0000";
+            }
+        }
+
+        /// <summary>
+        /// 每个 gen 只允许一条 bestmove：抢占成功返回 true。
+        /// 用 CAS 循环而不是 CompareExchange(ref f, gen, gen)——后者只有"当前值恰好等于 gen"
+        /// 才会写入，第一次抢占（当前值 -1）根本不会落库，看门狗与搜索线程就会各发一条。
+        /// </summary>
+        private bool ClaimBestmove(int gen)
+        {
+            while (true)
+            {
+                int cur = Thread.VolatileRead(ref bestmoveGen);
+                if (cur >= gen) return false;        // 本代或更晚的一代已经发过
+                if (Interlocked.CompareExchange(ref bestmoveGen, gen, cur) == cur) return true;
+            }
+        }
+
+        private bool IsBestmoveClaimed(int gen)
+        {
+            return Thread.VolatileRead(ref bestmoveGen) >= gen;
+        }
+
+        /// <summary>看门狗：单步超过硬上限就自己吐 bestmove，别指望卡住的搜索线程。</summary>
+        private void Watchdog()
+        {
+            while (true)
+            {
+                Thread.Sleep(50);
+                long dl = Interlocked.Read(ref searchDeadlineMs);
+                if (dl <= 0) continue;
+                if (Clock.NowMs() < dl) continue;
+
+                int gen = Gen;
+                if (!ClaimBestmove(gen))
+                {
+                    Interlocked.Exchange(ref searchDeadlineMs, 0);
+                    continue;
+                }
+                Interlocked.Exchange(ref searchDeadlineMs, 0);
+
+                string mv = FallbackMove();
+                StopFlag = true;
+                Cancel.Set();
+
+                Log.Write("watchdog: gen=" + gen + " 超过硬上限，兜底 bestmove " + mv);
+                Stdio.Err("[hunan] 单步搜索超过硬上限，已兜底回 " + mv);
+                Stdio.Out("bestmove " + mv);
+            }
+        }
+
+        /// <summary>
+        /// 三层融合 + 温度采样，返回 (move, cp, mate, p)。mate 为 null 表示普通分。
+        /// initWaitMs：为初始化最多等多久（等不到就退化成合法着，绝不让 GUI 干等）。
+        /// analyseDeadlineMs &gt; 0：单步分析的硬上限；&lt;= 0 用引擎默认（go infinite 走这条）。
+        /// </summary>
+        public SampleResult SampleMove(int depth, Canceller cancel, int initWaitMs, double analyseDeadlineMs)
+        {
+            if (initWaitMs > 0 && !EnsureReady(initWaitMs / 1000.0, true))
+            {
+                Log.Write("go 时初始化未就绪（已等 " + initWaitMs + "ms），先回合法着");
+                Stdio.Err("[hunan] 初始化未就绪，先回合法着（本步可能偏弱）");
+                return RandomLegal();
+            }
+
             Board bd = Pos;
-            List<string> legalList = bd.GenMoves();
+            List<string> legalList;
+            try
+            {
+                legalList = bd.GenMoves();
+            }
+            catch (Exception e)
+            {
+                Log.Write("GenMoves 异常 " + e.GetType().Name + ": " + e.Message);
+                return RandomLegal();
+            }
             List<string> legal = new List<string>(legalList);
             legal.Sort(StringComparer.Ordinal);
 
@@ -875,7 +1058,7 @@ namespace Hunan
             }
 
             double tEng = Clock.NowMs();
-            List<Candidate> cands = eng.Analyse(bd.ToFen(), depth, OptInt("MultiPV"), cancel, null);
+            List<Candidate> cands = eng.Analyse(bd.ToFen(), depth, OptInt("MultiPV"), cancel, null, analyseDeadlineMs);
             if (cancel == null || !cancel.IsSet) NoteCost(depth, Clock.NowMs() - tEng);
 
             List<Candidate> kept = new List<Candidate>();
@@ -883,24 +1066,10 @@ namespace Hunan
             {
                 if (Contains(legal, cands[i].Move) && !Contains(Banned, cands[i].Move)) kept.Add(cands[i]);
             }
-            if (kept.Count == 0)
-            {
-                res.Move = legal[Rng.Next(legal.Count)];
-                res.Cp = 0;
-                res.Mate = null;
-                res.P = 0.0;
-                return res;
-            }
+            if (kept.Count == 0) return RandomLegal();
 
-            kept = ApplyRepeatBan(bd, kept, legal, depth, cancel);
-            if (kept.Count == 0)
-            {
-                res.Move = legal[Rng.Next(legal.Count)];
-                res.Cp = 0;
-                res.Mate = null;
-                res.P = 0.0;
-                return res;
-            }
+            kept = ApplyRepeatBan(bd, kept, legal, depth, cancel, analyseDeadlineMs);
+            if (kept.Count == 0) return RandomLegal();
 
             int[] cps = new int[kept.Count];
             int best = int.MinValue;
@@ -1001,6 +1170,18 @@ namespace Hunan
             return res;
         }
 
+        /// <summary>
+        /// 内部自测用：HUNAN_TEST_HARD_MS=200 会把单步硬上限钉死在这个值，
+        /// 用来验证 watchdog 兜底路径（正常使用不要设）。0 = 不干预。
+        /// </summary>
+        private static int ForcedHardMs()
+        {
+            string s = Environment.GetEnvironmentVariable("HUNAN_TEST_HARD_MS");
+            int v;
+            if (!string.IsNullOrEmpty(s) && int.TryParse(s, out v) && v > 0) return v;
+            return 0;
+        }
+
         public void CmdGo(string line)
         {
             double tGo = Clock.NowMs();
@@ -1068,20 +1249,45 @@ namespace Hunan
             double? target = PadTarget(budget);
 
             HaltSearch();
-            if (OptDirty) ApplyEngineOptions(true);
             StopFlag = false;
             Cancel = new Canceller();
             Pending = null;
             int gen = Gen;
 
+            // 单步硬上限：到点由 watchdog 直接吐 bestmove。
+            //   go infinite / ponder 不设（本来就要等 stop）
+            //   有预算：目标时长 + 余量
+            //   只有 depth：按标定表估一个宽松上限，绝不无限等
+            int hardMs = 0;
+            if (waitMode == null)
+            {
+                if (target.HasValue)
+                {
+                    hardMs = (int)target.Value + SearchWatchdogSlackMs;
+                }
+                else
+                {
+                    double est = EstMs(depth, Math.Max(2, OptInt("MultiPV")));
+                    hardMs = (int)Math.Min(20000.0, est * 4.0 + 2500.0);
+                }
+            }
+            int forcedHard = ForcedHardMs();
+            if (forcedHard > 0 && waitMode == null)
+            {
+                hardMs = forcedHard;
+                Log.Write("HUNAN_TEST_HARD_MS 生效：单步硬上限 " + hardMs + "ms");
+            }
+            if (hardMs > 0) Interlocked.Exchange(ref searchDeadlineMs, (long)(Clock.NowMs() + hardMs));
+            else Interlocked.Exchange(ref searchDeadlineMs, 0);
             int d = depth;
             string wm = waitMode;
             int? bud = budget;
             double? tgt = target;
             double t0 = tGo;
+            int hard = hardMs;
             Thread th = new Thread(delegate()
             {
-                RunSearch(d, wm, gen, tgt, bud, t0);
+                RunSearch(d, wm, gen, tgt, bud, t0, hard);
             });
             th.IsBackground = true;
             th.Name = "search";
@@ -1089,40 +1295,68 @@ namespace Hunan
 
             Log.Write("go depth=" + depth + " wait=" + (waitMode == null ? "-" : waitMode)
                       + " gen=" + gen + " budget=" + (budget.HasValue ? budget.Value.ToString() : "-")
-                      + " target=" + (target.HasValue ? F0(target.Value) : "-"));
+                      + " target=" + (target.HasValue ? F0(target.Value) : "-")
+                      + " hard=" + (hardMs > 0 ? hardMs.ToString() : "-"));
             th.Start();
         }
 
-        /// <summary>让在途搜索作废并收干净，避免两路搜索交叉吐 bestmove。</summary>
+        /// <summary>
+        /// 让在途搜索作废并收干净，避免两路搜索交叉吐 bestmove。
+        /// join 是有上限的：搜索线程要是卡在引擎读上，不能把协议循环一起拖死
+        /// （结果靠 gen 作废，bestmove 靠 watchdog 兜底）。
+        /// </summary>
         private void HaltSearch()
         {
             Gen++;
             StopFlag = true;
             Cancel.Set();
+            Interlocked.Exchange(ref searchDeadlineMs, 0);
             Thread t = SearchThread;
-            if (t != null && t.IsAlive) t.Join(10000);
+            if (t != null && t.IsAlive && !t.Join(HaltJoinMs))
+            {
+                Log.Write("在途搜索 " + HaltJoinMs + "ms 未退出，放弃等待（结果按 gen 作废）");
+            }
             SearchThread = null;
         }
 
-        private void RunSearch(int depth, string waitMode, int gen, double? target, int? budget, double t0)
+        private void RunSearch(int depth, string waitMode, int gen, double? target, int? budget, double t0, int hardMs)
         {
             Board bd0 = Pos;
-            SampleResult r;
+            SampleResult r = null;
             try
             {
-                r = SampleMove(depth, Cancel);
+                // Hash/Threads 的重启推迟到这里做：它要 400ms 左右，
+                // 放在协议循环里会让"下一步棋"直接超时。
+                if (OptDirty) ApplyEngineOptions(true);
+                if (pendingNewGame)
+                {
+                    Engine ne;
+                    lock (EngLock) { ne = Eng; }
+                    if (ne != null)
+                    {
+                        try
+                        {
+                            ne.NewGame();
+                        }
+                        catch (Exception e)
+                        {
+                            Log.Write("补发 ucinewgame 失败: " + e.Message);
+                        }
+                    }
+                    pendingNewGame = false;
+                }
+
+                int initWait = GoInitWaitMs;
+                if (budget.HasValue && budget.Value < initWait) initWait = Math.Max(800, budget.Value);
+                double analyseDeadline = hardMs > 0 ? hardMs - (Clock.NowMs() - t0) : 0;
+                if (hardMs > 0 && analyseDeadline < 500) analyseDeadline = 500;
+                r = SampleMove(depth, Cancel, initWait, analyseDeadline);
             }
             catch (Exception e)
             {
                 Log.Write("搜索异常 " + e.GetType().Name + ": " + e.Message);
                 Stdio.Err("[hunan] 搜索异常: " + e.Message);
-                r = new SampleResult();
-                List<string> legal = Pos.GenMoves();
-                legal.Sort(StringComparer.Ordinal);
-                r.Move = legal.Count > 0 ? legal[0] : null;
-                r.Cp = 0;
-                r.Mate = null;
-                r.P = 0.0;
+                r = RandomLegal();
             }
 
             if (gen != Gen)
@@ -1130,12 +1364,24 @@ namespace Hunan
                 Log.Write("搜索 gen=" + gen + " 结果作废（当前 gen=" + Gen + "）");
                 return;
             }
+            if (r == null) r = RandomLegal();
 
             if (r.Move == null)
             {
                 // 被将死/困毙：不管 GUI 发的是 go 还是 go infinite，都必须立刻回
-                AfterMy = null;
-                Stdio.Out("bestmove 0000");
+                if (ClaimBestmove(gen))
+                {
+                    AfterMy = null;
+                    Stdio.Out("bestmove 0000");
+                    Log.Write("bestmove 0000（无合法着）用时 " + F0(Clock.NowMs() - t0) + "ms");
+                }
+                return;
+            }
+
+            // watchdog 已经兜底发过 bestmove：这条搜索结果直接丢掉，避免出现两条
+            if (IsBestmoveClaimed(gen))
+            {
+                Log.Write("搜索 gen=" + gen + " 已被 watchdog 兜底，丢弃");
                 return;
             }
 
@@ -1170,6 +1416,11 @@ namespace Hunan
                     Log.Write("补齐期间 gen=" + gen + " 已过期，丢弃 bestmove");
                     return;
                 }
+                if (IsBestmoveClaimed(gen))
+                {
+                    Log.Write("补齐期间 gen=" + gen + " 已被 watchdog 兜底，丢弃");
+                    return;
+                }
             }
 
             if (waitMode != null)
@@ -1184,6 +1435,7 @@ namespace Hunan
                 }
             }
 
+            if (!ClaimBestmove(gen)) return;
             Stdio.Out("bestmove " + r.Move);
 
             if (object.ReferenceEquals(Pos, bd0))
@@ -1208,8 +1460,12 @@ namespace Hunan
         {
             StopFlag = true;
             Cancel.Set();
+            Interlocked.Exchange(ref searchDeadlineMs, 0);
             Thread t = SearchThread;
-            if (t != null && t.IsAlive) t.Join(10000);
+            if (t != null && t.IsAlive && !t.Join(HaltJoinMs))
+            {
+                Log.Write("stop：搜索线程 " + HaltJoinMs + "ms 未退出，先放行协议循环");
+            }
             SearchThread = null;
             Pending = null;
         }
@@ -1226,23 +1482,31 @@ namespace Hunan
             else if (head == "isready") CmdIsReady();
             else if (head == "ucinewgame")
             {
+                // 注意：这里绝不能等初始化。GUI 常常 ucci 之后立刻发 ucinewgame，
+                // 原来那句 EnsureReady(120s) 会把协议循环焊死——isready 收不到、
+                // 超时后 GUI 就报「引擎未在预期时间内响应」。
                 HaltSearch();
                 Pos = Board.Start();
                 Banned = new List<string>();
                 AfterMy = null;
-                EnsureReady(120.0, false);
+                pendingNewGame = true;
                 Engine eng;
                 lock (EngLock) { eng = Eng; }
-                if (eng != null)
+                if (eng != null && Ready.IsSet)
                 {
                     try
                     {
                         eng.NewGame();
+                        pendingNewGame = false;
                     }
                     catch (Exception)
                     {
                         StartEngine();
                     }
+                }
+                else
+                {
+                    Log.Write("ucinewgame 早于初始化完成，记账待补发");
                 }
             }
             else if (head == "setoption") CmdSetOption(line);
@@ -1252,7 +1516,20 @@ namespace Hunan
                 CmdPosition(line);
             }
             else if (head == "banmoves") CmdBanMoves(line);
-            else if (head == "go") CmdGo(line);
+            else if (head == "go")
+            {
+                try
+                {
+                    CmdGo(line);
+                }
+                catch (Exception e)
+                {
+                    // go 自己炸了也必须回一条 bestmove，不能让 GUI 干等
+                    Log.Write("go 处理异常 " + e.GetType().Name + ": " + e.Message);
+                    Stdio.Err("[hunan] go 处理异常: " + e.Message);
+                    Stdio.Out("bestmove " + FallbackMove());
+                }
+            }
             else if (head == "stop") CmdStop();
             else if (head == "ponderhit")
             {
@@ -1275,6 +1552,7 @@ namespace Hunan
                 string line = raw.Trim();
                 if (line.Length == 0) continue;
                 Log.Write(">> " + line);
+                double tCmd = Clock.NowMs();
                 try
                 {
                     if (!Dispatch(line)) break;
@@ -1283,6 +1561,19 @@ namespace Hunan
                 {
                     Log.Write("命令异常 " + e.GetType().Name + ": " + e.Message + " | " + line);
                     Stdio.Err("[hunan] 命令处理异常: " + e.Message + " | " + line);
+                }
+                // 埋点：任何命令把协议循环卡住超过 150ms 都值得记一笔
+                // （GUI 判"未响应"基本都长这样）。isready 例外——它本来就按设计
+                // 为初始化等最多 ReadyWaitMs，另有 "isready 因初始化等待" 一行。
+                double el = Clock.NowMs() - tCmd;
+                if (el > 150.0)
+                {
+                    int sp = line.IndexOf(' ');
+                    string head = sp > 0 ? line.Substring(0, sp) : line;
+                    if (!string.Equals(head, "isready", StringComparison.OrdinalIgnoreCase))
+                    {
+                        Log.Write("慢命令 " + head + " 用时 " + F0(el) + "ms（期间协议循环被阻塞）");
+                    }
                 }
             }
 

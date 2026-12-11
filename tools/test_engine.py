@@ -757,6 +757,110 @@ def t_gbk_path(e):
     return "GBK 中文路径正确解码，先验缺失仅告警"
 
 
+def t_gui_strict(cmd):
+    """模拟计时很紧的棋软：握手、就绪、单步都必须落在预期窗口内。
+
+    这是「引擎未在预期时间内响应」的回归用例——把三条最容易踩线的路径
+    用硬阈值钉住：ucciok 不等初始化、readyok 不超过 1 秒级、单步不超预算。
+    """
+    t0 = time.time()
+    e = EngineProc(list(cmd))
+    try:
+        e.send("ucci")
+        e.expect("ucciok", 5)
+        hs = (time.time() - t0) * 1000
+        e.send("isready")
+        e.expect("readyok", 5)
+        rdy = (time.time() - t0) * 1000
+        assert hs < 1200, f"ucciok 用了 {hs:.0f}ms，GUI 加载窗口会被顶穿"
+        assert rdy < 2500, f"readyok 用了 {rdy:.0f}ms，GUI 加载窗口会被顶穿"
+        e.send("position startpos")
+        rows = []
+        for _ in range(3):
+            t1 = time.time()
+            mv, _ = go_and_wait(e, "go movetime 300", 10)
+            ms = (time.time() - t1) * 1000
+            assert mv in legal_moves(START_FEN), f"movetime 300 返回 {mv} 非法"
+            assert ms <= 300 + 150, f"movetime 300 用了 {ms:.0f}ms，贴着上限会判超时"
+            rows.append(f"{ms:.0f}")
+    finally:
+        e.shutdown()
+    return f"ucciok {hs:.0f}ms readyok {rdy:.0f}ms 单步 {'/'.join(rows)}ms"
+
+
+def t_go_before_ready(cmd):
+    """握手后不等 isready 直接要棋：初始化还在跑，也必须按时回 bestmove。"""
+    e = EngineProc(list(cmd))
+    try:
+        e.send("ucci")
+        e.expect("ucciok", 5)
+        e.send("position startpos")
+        t0 = time.time()
+        e.send("go depth 6")
+        got, ok = e.read_until(lambda l: l.startswith("bestmove"), 10)
+        assert ok, f"初始化中 go 没回 bestmove，收到 {got[-4:]}"
+        ms = (time.time() - t0) * 1000
+        mv = bestmove_of(got)
+        assert mv in legal_moves(START_FEN), f"返回 {mv} 非法"
+    finally:
+        e.shutdown()
+    return f"初始化中 go 仍 {ms:.0f}ms 回 bestmove {mv}"
+
+
+def t_newgame_before_ready(cmd):
+    """GUI 常在 ucci 之后立刻发 ucinewgame：不能因此把协议循环卡住。"""
+    e = EngineProc(list(cmd))
+    try:
+        e.send("ucci")
+        e.send("ucinewgame")
+        t0 = time.time()
+        e.send("isready")
+        e.expect("readyok", 6)
+        dt = (time.time() - t0) * 1000
+        assert dt < 2500, f"ucinewgame+isready 用了 {dt:.0f}ms，协议循环被阻塞"
+        e.send("position startpos")
+        mv, _ = go_and_wait(e, "go depth 6", 10)
+        assert mv in legal_moves(START_FEN), f"返回 {mv} 非法"
+    finally:
+        e.shutdown()
+    return f"ucinewgame 早到不阻塞，readyok {dt:.0f}ms，随后走子正常"
+
+
+def t_watchdog(cmd):
+    """硬上限到点必须兜底回 bestmove，且同一代只能有一条。
+
+    用 HUNAN_TEST_HARD_MS 把单步硬上限钉到 250ms，再要一步 movetime 1500：
+    正常应该 1.5s 才回，现在必须 0.25s 左右就回，而且之后还能继续正常走子。
+    """
+    env = dict(os.environ)
+    env["HUNAN_TEST_HARD_MS"] = "250"
+    e = EngineProc(list(cmd), env=env)
+    try:
+        e.send("ucci")
+        e.expect("ucciok", 10)
+        e.sync(20)
+        e.send("position startpos")
+        t0 = time.time()
+        e.send("go movetime 1500")
+        got, ok = e.read_until(lambda l: l.startswith("bestmove"), 10)
+        assert ok, f"硬上限到点没有 bestmove，收到 {got[-4:]}"
+        ms = (time.time() - t0) * 1000
+        mv = bestmove_of(got)
+        assert mv in legal_moves(START_FEN), f"兜底着 {mv} 非法"
+        assert ms < 1200, f"硬上限 250ms，却用了 {ms:.0f}ms 才回"
+        # 同一代不能有第二条 bestmove
+        extra = e.drain(1.5)
+        dup = [l for l in extra if l.startswith("bestmove")]
+        assert not dup, f"同一代出现多条 bestmove: {dup}"
+        # 兜底之后必须还能正常走
+        e.send("position startpos")
+        mv2, _ = go_and_wait(e, "go depth 6", 15)
+        assert mv2 in legal_moves(START_FEN), f"兜底之后返回 {mv2} 非法"
+    finally:
+        e.shutdown()
+    return f"硬上限 250ms -> {ms:.0f}ms 回 {mv}，无重复 bestmove，后续正常"
+
+
 def t_handshake_latency(cmd):
     """握手必须秒回：不能等「载先验表 + 拉引擎 + 加载 NNUE」做完才回 ucciok。"""
     e = EngineProc(list(cmd))
@@ -1110,6 +1214,10 @@ def main():
     run("无残留进程", t_no_orphan, cmd)
     run("强杀无残留", t_kill_no_orphan, cmd)
     run("握手延迟", t_handshake_latency, cmd)
+    run("严格 GUI 时序", t_gui_strict, cmd)
+    run("初始化中 go", t_go_before_ready, cmd)
+    run("ucinewgame 早到", t_newgame_before_ready, cmd)
+    run("硬上限兜底", t_watchdog, cmd)
     run("先 isready 再握手", t_isready_first, cmd)
     run("日志落盘", t_log_file, cmd)
     run("--diag 自检", t_diag, cmd)

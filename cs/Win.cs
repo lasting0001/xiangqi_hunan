@@ -63,7 +63,28 @@ namespace Hunan
             }
         }
 
-        private static bool HasExe(string dir)
+        /// <summary>
+        /// 只按已知引擎文件名探测（纯 stat，不枚举目录）。
+        /// 握手阶段只能走这条路：GUI 的加载超时通常只有 1-3 秒，
+        /// 而 <c>Directory.GetFiles</c> 在慢盘、网络路径、杀软钩子上能卡几百毫秒到几秒。
+        /// </summary>
+        private static bool HasKnownExe(string dir)
+        {
+            try
+            {
+                if (!Directory.Exists(dir)) return false;
+                if (File.Exists(Path.Combine(dir, EngineExeName))) return true;
+                if (File.Exists(Path.Combine(dir, "Duffish3.exe"))) return true;
+                return false;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>任意 *.exe 都算（支持用户自备引擎），代价是一次目录枚举。</summary>
+        private static bool HasAnyExe(string dir)
         {
             try
             {
@@ -89,19 +110,41 @@ namespace Hunan
 
         public static string EngineDir()
         {
-            string env = Environment.GetEnvironmentVariable("XIANGQI_ENGINE_DIR");
-            if (!string.IsNullOrEmpty(env) && HasExe(env)) return env;
+            return EngineDir(true);
+        }
 
-            // 先看 exe 同级，再逐级向上找两级：这样 dist_cs\HunanSampler.exe 也能
-            // 命中仓库根的 引擎\Duffish3\，本地测试不必额外设环境变量。
-            // 发布版把 engine\ 放在 exe 同级，第一轮就命中，不会往上找。
+        /// <summary>
+        /// allowScan=false 时只做精确文件名探测，绝不枚举目录——握手前用它，
+        /// 保证"回 ucciok"这件事与磁盘/网络速度无关。
+        /// </summary>
+        public static string EngineDir(bool allowScan)
+        {
+            string env = Environment.GetEnvironmentVariable("XIANGQI_ENGINE_DIR");
+            if (!string.IsNullOrEmpty(env) && HasKnownExe(env)) return env;
+
+            // 第一轮：已知文件名（Duffish3_bmi2.exe / Duffish3.exe），18 次 stat
             string dir = AppDir();
             for (int up = 0; up < 3 && !string.IsNullOrEmpty(dir); up++)
             {
                 for (int i = 0; i < EngineDirNames.Length; i++)
                 {
                     string cand = Path.Combine(dir, EngineDirNames[i].Replace('/', Path.DirectorySeparatorChar));
-                    if (HasExe(cand)) return cand;
+                    if (HasKnownExe(cand)) return cand;
+                }
+                DirectoryInfo parent = Directory.GetParent(dir);
+                if (parent == null) break;
+                dir = parent.FullName;
+            }
+            if (!allowScan) return null;
+
+            // 第二轮：任意 *.exe（用户自备引擎）。只有第一轮没命中才付枚举的代价。
+            dir = AppDir();
+            for (int up = 0; up < 3 && !string.IsNullOrEmpty(dir); up++)
+            {
+                for (int i = 0; i < EngineDirNames.Length; i++)
+                {
+                    string cand = Path.Combine(dir, EngineDirNames[i].Replace('/', Path.DirectorySeparatorChar));
+                    if (HasAnyExe(cand)) return cand;
                 }
                 DirectoryInfo parent = Directory.GetParent(dir);
                 if (parent == null) break;
@@ -138,12 +181,12 @@ namespace Hunan
             return ExtractEmbeddedEngine();
         }
 
-        /// <summary>只报告引擎位置，不触发内置资源解包（写日志头用，避免拖慢握手）。</summary>
+        /// <summary>只报告引擎位置，不触发内置资源解包、也不枚举目录（写日志头用）。</summary>
         public static string EngineHint()
         {
             string env = Environment.GetEnvironmentVariable("XIANGQI_ENGINE_EXE");
             if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
-            string dir = EngineDir();
+            string dir = EngineDir(false);
             if (dir != null) return dir;
             return HasResource("Duffish3_bmi2.exe") ? "embedded（首次运行解包到 %LOCALAPPDATA%）" : "(未找到)";
         }

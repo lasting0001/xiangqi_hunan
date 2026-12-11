@@ -28,7 +28,7 @@ top-3 >= 60%          : PASS
 ```
 
 > 这组数字来自 v1.5 的拟合与验收流程（`python-runtime` 分支可复现）。v2.0 是同一套
-> 公式与参数的 C# 移植，用**黄金数据自检 143/143** 与**协议套件 50/50** 验证行为一致，
+> 公式与参数的 C# 移植，用**黄金数据自检 143/143** 与**协议套件 54/54** 验证行为一致，
 > 未重跑语料级验收。
 
 ## 2. 指标怎么定的（重要）
@@ -58,7 +58,7 @@ cs/                  C# 实现（9 个文件，约 3,700 行，只用 BCL）
 
 build_cs.bat         一键编译（找系统自带编译器，输出 dist_cs/HunanSampler.exe）
 tools/
-  test_engine.py     协议全面测试（50 项，驱动 exe 走 stdin/stdout）
+  test_engine.py     协议全面测试（54 项，驱动 exe 走 stdin/stdout）
   convert_book.py    book.pkl -> book.bin(gzip) + 黄金自检数据
   lint_cs5.py        C# 5 语法守卫（自带编译器不支持 C# 6+）
   pack_cs.py         打发布包（exe + engine/ + 使用说明）
@@ -91,18 +91,25 @@ GUI 里加载 `HunanSampler.exe`：兵河五四 / Arena 选 UCI，象棋巫师 /
 
 时间控制：GUI 给的 `movetime` / `wtime btime` 会被真正执行——预算太小自动降深度防超时
 （A 兜底），出分后再补一段停顿让节奏像人（B 补齐）：目标时长 = 棋软预算 +
-`[ThinkRandomMin, ThinkRandMax]` 的随机抖动，最终夹进 `[100, 30000]` ms。
+`[ThinkRandomMin, ThinkRandMax]` 的随机抖动 − 15 ms，最终夹进 `[100, 30000]` ms。
+
+另外两条"不许没回应"的硬约束（v2.0.1）：
+
+- **协议循环永不被阻塞**：`ucinewgame` 不再等初始化（早到就记账、起来后补发），
+  `isready` 最多为初始化等 0.9 s，`position`/`stop` 对在途搜索只做限时 join。
+- **每条 `go` 必有 `bestmove`**：单步硬上限 = 目标时长 + 1.2 s，到点看门狗直接回一条
+  合法着（优先用引擎已搜到的最优着）。日志里会留 `watchdog: gen=N 超过硬上限`。
 
 加载慢、GUI 报「引擎未在预期时间内响应」时：每次运行都会写 `HunanSampler.log`
 （exe 同级，写不进去就落 `%TEMP%`），里面 `>>` 是 GUI 的命令、`<<` 是引擎的回复、
-每行带毫秒时间戳；`HunanSampler.exe --diag` 会打印各阶段耗时。
+`慢命令` 是堵住协议循环的那条、每行带毫秒时间戳；`HunanSampler.exe --diag` 会打印各阶段耗时。
 
 ## 5. 构建与验证
 
 ```bash
 python tools/convert_book.py     # book.pkl -> data/book.bin + data/selftest.txt
 build_cs.bat                     # 一次编译 -> dist_cs/HunanSampler.exe
-tools\verify_cs.bat              # 构建 + 自检 + 50 项协议测试，一条命令
+tools\verify_cs.bat              # 构建 + 自检 + 54 项协议测试，一条命令
 ```
 
 `build_cs.bat` 自己找 `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`
@@ -115,10 +122,10 @@ tools\verify_cs.bat              # 构建 + 自检 + 50 项协议测试，一条
 | 命令 | 验什么 |
 |---|---|
 | `HunanSampler.exe --selftest` | Zobrist（MT19937 逐位复刻 CPython `random`）、53 个局面的哈希与合法着、34 个局面的先验表计数。不需要引擎 |
-| `python tools/test_engine.py --exe dist_cs\HunanSampler.exe` | 50 项协议测试：握手、合法性、infinite/stop、ponder、将死回 0000、重复禁令、历史续接、时间控制、无残留进程、协议纯净度 |
+| `python tools/test_engine.py --exe dist_cs\HunanSampler.exe` | 54 项协议测试：握手、合法性、infinite/stop、ponder、将死回 0000、重复禁令、历史续接、时间控制、严格 GUI 时序、初始化中 go、无残留进程、协议纯净度 |
 | `HunanSampler.exe --diag` | 各阶段启动耗时，用来判断 GUI 加载超时卡在哪 |
 
-当前状态：自检 **143/143**、协议套件 **50/50**（936 与 65001 两种控制台代码页各跑一遍）。
+当前状态：自检 **143/143**、协议套件 **54/54**（936 与 65001 两种控制台代码页各跑一遍）。
 
 ## 6. 模型
 
@@ -173,9 +180,14 @@ p       = softmax(logit)
 
 ## 9. 版本与分支
 
+| 版本 | 内容 |
+|---|---|
+| **v2.0.1** | 治「引擎未在预期时间内响应」：握手路径零磁盘 I/O、`ucinewgame` 不再阻塞协议循环、`isready` 等待 0.9 s、单步硬上限 + 看门狗兜底 `bestmove`、补齐提前 15 ms、引擎超时 60 s→15 s |
+| v2.0 | C# 单文件版（自带编译器直编，零 Python 依赖），行为对齐 Python v1.5 |
+
 | 分支 | 内容 |
 |---|---|
-| `main` | C# 实现（v2.0）+ 构建/验证工具 + 先验表数据 |
+| `main` | C# 实现（v2.0.1）+ 构建/验证工具 + 先验表数据 |
 | `python-runtime` | v1.5 的完整 Python 实现：运行时、离线拟合流程（`dataset/score/fit/policy/eval/selfplay`）、语料与实验数据 |
 
 Python 运行时已从 main 移除（`xq/` 只留 `board.py` 作为测试用的参考实现）。
