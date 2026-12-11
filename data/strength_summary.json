@@ -1,0 +1,210 @@
+{
+  "strength_depth.json": {
+    "4": {
+      "eq": "<2",
+      "slider": null,
+      "scores": [
+        0.25,
+        0.125,
+        0.25,
+        0.375
+      ],
+      "n": [
+        4,
+        4,
+        4,
+        4
+      ]
+    },
+    "6": {
+      "eq": 5.0,
+      "slider": 5,
+      "scores": [
+        0.625,
+        0.75,
+        0.5,
+        0.125
+      ],
+      "n": [
+        4,
+        4,
+        4,
+        4
+      ]
+    },
+    "8": {
+      "eq": ">7",
+      "slider": null,
+      "scores": [
+        0.75,
+        0.75,
+        0.875,
+        0.75
+      ],
+      "n": [
+        4,
+        4,
+        4,
+        4
+      ]
+    },
+    "10": {
+      "eq": ">7",
+      "slider": null,
+      "scores": [
+        0.875,
+        0.875,
+        0.75,
+        0.75
+      ],
+      "n": [
+        4,
+        4,
+        4,
+        4
+      ]
+    }
+  },
+  "strength_temp.json": {
+    "25": {
+      "eq": 3.0,
+      "slider": 3,
+      "scores": [
+        0.875,
+        0.5,
+        1.0,
+        0.375
+      ],
+      "n": [
+        4,
+        4,
+        4,
+        4
+      ]
+    },
+    "50": {
+      "eq": 5.0,
+      "slider": 5,
+      "scores": [
+        0.875,
+        0.75,
+        0.5,
+        0.25
+      ],
+      "n": [
+        4,
+        4,
+        4,
+        4
+      ]
+    },
+    "100": {
+      "eq": 3.8,
+      "slider": 4,
+      "scores": [
+        0.625,
+        0.75,
+        0.125,
+        0.375
+      ],
+      "n": [
+        4,
+        4,
+        4,
+        4
+      ]
+    },
+    "200": {
+      "eq": 5.0,
+      "slider": 5,
+      "scores": [
+        0.125,
+        0.75,
+        0.5,
+        0.375
+      ],
+      "n": [
+        4,
+        4,
+        4,
+        4
+      ]
+    },
+    "400": {
+      "eq": 2,
+      "slider": 2,
+      "scores": [
+        0.5,
+        0.5,
+        0.375,
+        0.375
+      ],
+      "n": [
+        4,
+        4,
+        4,
+        4
+      ]
+    }
+  },
+  "temp_pairs4_recovered": {
+    "note": "recovered from run log; 16 games per cell; pairs=4",
+    "cells": [
+      {
+        "value": 25,
+        "equivalent_depth": 6.75,
+        "equivalent_slider": 9,
+        "scores": [
+          0.812,
+          0.688,
+          0.938,
+          0.438
+        ]
+      },
+      {
+        "value": 50,
+        "equivalent_depth": 5.0,
+        "equivalent_slider": 5,
+        "scores": [
+          0.812,
+          0.75,
+          0.5,
+          0.375
+        ]
+      },
+      {
+        "value": 100,
+        "equivalent_depth": 3.67,
+        "equivalent_slider": 4,
+        "scores": [
+          0.688,
+          0.625,
+          0.25,
+          0.5
+        ]
+      },
+      {
+        "value": 200,
+        "equivalent_depth": 4.0,
+        "equivalent_slider": 4,
+        "scores": [
+          0.25,
+          0.562,
+          0.438,
+          0.438
+        ]
+      },
+      {
+        "value": 400,
+        "equivalent_depth": "<2",
+        "equivalent_slider": null,
+        "scores": [
+          0.312,
+          0.375,
+          0.25,
+          0.25
+        ]
+      }
+    ]
+  }
+}
