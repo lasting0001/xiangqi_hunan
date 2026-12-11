@@ -175,7 +175,6 @@ class Board:
         """sq 是否被 by_color 方攻击。"""
         f, r = file_of(sq), rank_of(sq)
         b = self.sq
-        up = by_color == BLACK          # 黑方向下走（rank 减小）
 
         # 车 / 炮：沿四条线扫描
         for dfile, drank in ((0, 1), (0, -1), (1, 0), (-1, 0)):
@@ -211,9 +210,12 @@ class Board:
             if b[legr * 9 + legf] is None:
                 return True
 
-        # 兵 / 卒
+        # 兵 / 卒：反查"能走到 sq 的那个兵"。
+        # 红兵向前（rank+1），所以能吃到 sq 的红兵在 sq 下方一格（rank-1）；
+        # 黑卒向前（rank-1），能吃到 sq 的黑卒在 sq 上方一格（rank+1）。
+        # 注意 fwd 是"兵相对 sq 的位置"，不是"兵的前进方向"，两者符号相反。
         pp = "P" if by_color == RED else "p"
-        fwd = -1 if up else 1          # 对手兵从哪个方向过来
+        fwd = -1 if by_color == RED else 1
         for df, dr in ((0, fwd), (1, 0), (-1, 0)):
             nf, nr = f + df, r + dr
             if in_board(nf, nr) and b[nr * 9 + nf] == pp:
