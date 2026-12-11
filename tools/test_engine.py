@@ -1146,8 +1146,9 @@ def t_time_movetime(e):
     for budget in (200, 800, 2000):
         mv, ms, _ = go_ms(e, f"go movetime {budget}")
         assert mv in legal_moves(START_FEN), f"movetime {budget} 返回 {mv} 非法"
-        assert ms <= budget + 300, f"movetime {budget} 用了 {ms:.0f}ms，超预算"
-        assert ms >= budget - 60, f"movetime {budget} 只用了 {ms:.0f}ms，没补到位"
+        # GUI 从它发出 go 起算，管道往返还要十几毫秒；必须留出余量，不能贴着预算回
+        assert ms <= budget + 40, f"movetime {budget} 用了 {ms:.0f}ms，会踩 GUI 的计时线"
+        assert ms >= budget * 0.85, f"movetime {budget} 只用了 {ms:.0f}ms，没补到位"
         rows.append(f"{budget}->{ms:.0f}")
     return "按预算补齐 " + "  ".join(rows)
 

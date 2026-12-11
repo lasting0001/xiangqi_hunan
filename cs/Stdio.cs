@@ -31,6 +31,7 @@ namespace Hunan
         private static Encoding fallback;
         private static IEnumerator<string> lines;
         private static bool firstChunkLogged;
+        private static double lastDataMs = Clock.NowMs();
         private static bool verbose;
         private static bool verboseRead;
         private static long outBytes;
@@ -409,6 +410,7 @@ namespace Hunan
             byte[] buf = new byte[65536];
             MemoryStream cur = new MemoryStream(256);
             double lastBeat = Clock.NowMs();
+            double beatGap = 5000.0;
             while (true)
             {
                 int n = 0;
@@ -425,10 +427,12 @@ namespace Hunan
                     else if (avail == 0)
                     {
                         double now = Clock.NowMs();
-                        if (now - lastBeat >= 5000.0)
+                        if (now - lastBeat >= beatGap)
                         {
                             lastBeat = now;
-                            Log.Write("stdin 等待中 已 " + (now / 1000.0).ToString("F0") + "s，管道内 0 字节");
+                            beatGap = 60000.0;      // 之后每分钟一条，别刷爆日志
+                            Log.Write("stdin 空闲 " + ((now - lastDataMs) / 1000.0).ToString("F0")
+                                      + "s（自最后一个数据块），管道内 0 字节");
                         }
                         Thread.Sleep(5);
                         continue;
@@ -465,6 +469,7 @@ namespace Hunan
                     Log.Write("stdin 读到 EOF");
                     break;
                 }
+                lastDataMs = Clock.NowMs();
                 if (!firstChunkLogged)
                 {
                     // GUI 发的是 UTF-8 / GBK / UTF-16、有没有 BOM、是不是压根没发换行，

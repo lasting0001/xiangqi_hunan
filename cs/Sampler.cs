@@ -44,7 +44,7 @@ namespace Hunan
     internal sealed class Sampler
     {
         public const string Name = "Hunan Sampler";
-        public const string Version = "2.0.5";
+        public const string Version = "2.0.6";
         public const string Author = "xiangqi_hunan";
 
         // 握手必须在 GUI 的超时窗口内回，所以重活全部丢到后台线程
@@ -64,8 +64,11 @@ namespace Hunan
         // 单步搜索的硬上限（watchdog 兜底点）= 目标时长 + 这个余量
         private const int SearchWatchdogSlackMs = 1200;
 
-        // 补齐时提前一点收手：GUI 的计时从"它发出 go"开始算，我们贴着预算回就是踩线。
-        private const int PadGuardMs = 15;
+        // 补齐时提前收手：GUI 的计时从"它发出 go"开始算，管道往返还有 10~15ms。
+        // 固定 15ms 在 1000ms 预算下会被 GUI 的计时器正好卡住（实测 3 次被判到时限），
+        // 改成按预算取 8%，夹在 [20,200] ms。
+        private const int PadGuardMinMs = 20;
+        private const int PadGuardMaxMs = 200;
 
         private const int MinDepth = 4;
         private const double BudgetSafety = 0.9;
@@ -588,7 +591,10 @@ namespace Hunan
                 hi = tmp;
             }
             int jitter = hi > lo ? PadRng.Next(lo, hi + 1) : lo;
-            double t = budget.Value + jitter - PadGuardMs;
+            int guard = (int)(budget.Value * 0.08);
+            if (guard < PadGuardMinMs) guard = PadGuardMinMs;
+            if (guard > PadGuardMaxMs) guard = PadGuardMaxMs;
+            double t = budget.Value + jitter - guard;
             if (t < ThinkMinMs) t = ThinkMinMs;
             if (t > ThinkMaxMs) t = ThinkMaxMs;
             return t;
