@@ -58,7 +58,7 @@ cs/                  C# 实现（9 个文件，约 3,700 行，只用 BCL）
 
 build_cs.bat         一键编译（找系统自带编译器，输出 dist_cs/HunanSampler.exe）
 tools/
-  test_engine.py     协议全面测试（56 项，驱动 exe 走 stdin/stdout）
+  test_engine.py     协议全面测试（59 项，驱动 exe 走 stdin/stdout）
   convert_book.py    book.pkl -> book.bin(gzip) + 黄金自检数据
   lint_cs5.py        C# 5 语法守卫（自带编译器不支持 C# 6+）
   pack_cs.py         打发布包（exe + engine/ + 使用说明）
@@ -112,7 +112,7 @@ GUI 里加载 `HunanSampler.exe`：兵河五四 / Arena 选 UCI，象棋巫师 /
 ```bash
 python tools/convert_book.py     # book.pkl -> data/book.bin + data/selftest.txt
 build_cs.bat                     # 一次编译 -> dist_cs/HunanSampler.exe
-tools\verify_cs.bat              # 构建 + 自检 + 56 项协议测试，一条命令
+tools\verify_cs.bat              # 构建 + 自检 + 59 项协议测试，一条命令
 ```
 
 `build_cs.bat` 自己找 `%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe`
@@ -125,10 +125,10 @@ tools\verify_cs.bat              # 构建 + 自检 + 56 项协议测试，一条
 | 命令 | 验什么 |
 |---|---|
 | `HunanSampler.exe --selftest` | Zobrist（MT19937 逐位复刻 CPython `random`）、53 个局面的哈希与合法着、34 个局面的先验表计数。不需要引擎 |
-| `python tools/test_engine.py --exe dist_cs\HunanSampler.exe` | 56 项协议测试：握手、合法性、infinite/stop、ponder、将死回 0000、重复禁令、历史续接、时间控制、严格 GUI 时序、初始化中 go、无残留进程、协议纯净度 |
+| `python tools/test_engine.py --exe dist_cs\HunanSampler.exe` | 59 项协议测试：握手、合法性、infinite/stop、ponder、将死回 0000、重复禁令、历史续接、时间控制、严格 GUI 时序、初始化中 go、无残留进程、协议纯净度 |
 | `HunanSampler.exe --diag` | 各阶段启动耗时，用来判断 GUI 加载超时卡在哪 |
 
-当前状态：自检 **143/143**、协议套件 **56/56**（936 与 65001 两种控制台代码页各跑一遍）。
+当前状态：自检 **143/143**、协议套件 **59/59**（936 与 65001 两种控制台代码页各跑一遍）。
 
 ## 6. 模型
 
@@ -185,13 +185,14 @@ p       = softmax(logit)
 
 | 版本 | 内容 |
 |---|---|
-| **v2.0.2** | 治「引擎未在预期时间内响应」的**真正原因**：协议流行尾改为 `\r\n`（Python 版是文本模式自动转 CRLF，C# 版裸流只写 `\n`，按 `#13#10` 切行的棋软一行都收不到）；stdin 剥 BOM/NUL，首行原始字节记 hex |
+| **v2.0.3** | 诊断版：日志记录标准句柄类型（pipe/char）、父进程名、每次读到的原始字节；握手整块一次写出；stderr 默认静默（防 GUI 合并通道）；握手静默 2 s 自动换行尾重发；stdout 不是管道时自动改走 stderr |
+| v2.0.2 | 治「引擎未在预期时间内响应」的**真正原因**：协议流行尾改为 `\r\n`（Python 版是文本模式自动转 CRLF，C# 版裸流只写 `\n`，按 `#13#10` 切行的棋软一行都收不到）；stdin 剥 BOM/NUL，首行原始字节记 hex |
 | v2.0.1 | 治「引擎未在预期时间内响应」：握手路径零磁盘 I/O、`ucinewgame` 不再阻塞协议循环、`isready` 等待 0.9 s、单步硬上限 + 看门狗兜底 `bestmove`、补齐提前 15 ms、引擎超时 60 s→15 s |
 | v2.0 | C# 单文件版（自带编译器直编，零 Python 依赖），行为对齐 Python v1.5 |
 
 | 分支 | 内容 |
 |---|---|
-| `main` | C# 实现（v2.0.2）+ 构建/验证工具 + 先验表数据 |
+| `main` | C# 实现（v2.0.3）+ 构建/验证工具 + 先验表数据 |
 | `python-runtime` | v1.5 的完整 Python 实现：运行时、离线拟合流程（`dataset/score/fit/policy/eval/selfplay`）、语料与实验数据 |
 
 Python 运行时已从 main 移除（`xq/` 只留 `board.py` 作为测试用的参考实现）。

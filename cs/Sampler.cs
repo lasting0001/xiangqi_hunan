@@ -44,7 +44,7 @@ namespace Hunan
     internal sealed class Sampler
     {
         public const string Name = "Hunan Sampler";
-        public const string Version = "2.0.2";
+        public const string Version = "2.0.3";
         public const string Author = "xiangqi_hunan";
 
         // 握手必须在 GUI 的超时窗口内回，所以重活全部丢到后台线程
@@ -140,6 +140,13 @@ namespace Hunan
         // ucinewgame 提前到达时先记账，等引擎起来再补发
         private volatile bool pendingNewGame;
 
+        // 诊断：握手完成时刻 / 最后一条命令的时刻与内容
+        private double handshakeMs;
+        private double lastCmdMs;
+        private string lastCmd;
+        private string lastProto = "uci";
+        private bool handshakeRetried;
+
         public Sampler()
         {
             Opt = new Dictionary<string, object>();
@@ -167,6 +174,58 @@ namespace Hunan
             wd.IsBackground = true;
             wd.Name = "watchdog";
             wd.Start();
+
+            // 沉默看门狗：握手之后 GUI 一条命令都不发，是最典型的"它没认出 ucciok"。
+            Thread sw = new Thread(SilenceWatch);
+            sw.IsBackground = true;
+            sw.Name = "silence-watch";
+            sw.Start();
+        }
+
+        /// <summary>
+        /// 握手后 GUI 一直不说话 → 记一笔。这条日志能把"我们没回"和"回了但 GUI 没认"
+        /// 彻底分开：日志里有 << ucciok、随后没有 >> 任何命令，就是后者。
+        /// </summary>
+        private void SilenceWatch()
+        {
+            bool warned3 = false;
+            bool warned15 = false;
+            while (true)
+            {
+                Thread.Sleep(250);
+                double hs = handshakeMs;
+                if (hs <= 0) continue;
+                if (lastCmdMs > hs) continue;
+                double idle = Clock.NowMs() - hs;
+                if (!warned3 && idle >= 2000.0)
+                {
+                    warned3 = true;
+                    Log.Write("握手后 2s 没收到任何命令（最后一条 " + lastCmd + "）。"
+                              + "若 GUI 报「引擎未在预期时间内响应」，说明它没解析到我们的回复；"
+                              + "上面的 << 行就是实际写进管道的字节。");
+                    // 自愈：有的 GUI 是按 "\n" 切完直接做相等比较的，那样 "uciok\r" 就不匹配；
+                    // 反过来也有按 #13#10 切行的。换一种行尾再发一遍，两种都能覆盖。
+                    if (!handshakeRetried)
+                    {
+                        handshakeRetried = true;
+                        Stdio.Eol = Stdio.Eol == "\n" ? "\r\n" : "\n";
+                        Log.Write("握手重发：行尾切换为 " + (Stdio.Eol == "\n" ? "lf" : "crlf"));
+                        try
+                        {
+                            CmdUci(lastProto);
+                        }
+                        catch (Exception e)
+                        {
+                            Log.Write("握手重发失败 " + e.GetType().Name + ": " + e.Message);
+                        }
+                    }
+                }
+                else if (!warned15 && idle >= 12000.0)
+                {
+                    warned15 = true;
+                    Log.Write("握手后 12s 仍无命令；进程还活着，仍在等 stdin。");
+                }
+            }
         }
 
         // ---------- 选项读取 ----------
@@ -522,24 +581,33 @@ namespace Hunan
         // ---------- 协议 ----------
         public void CmdUci(string proto)
         {
-            Stdio.Out("id name " + Name + " " + Version);
-            Stdio.Out("id author " + Author);
+            lastProto = proto;
+            // 整块一次写出去：有些 GUI 发完 uci 只读一次管道，按行分十几次写它可能
+            // 只拿到头几行（尤其是消息模式管道，一次 ReadFile 只返回一条消息）。
+            List<string> block = new List<string>();
+            block.Add("id name " + Name + " " + Version);
+            block.Add("id author " + Author);
             for (int i = 0; i < OptionDefs.Length; i++)
             {
                 OptionDef d = OptionDefs[i];
                 if (d.Ranged)
                 {
-                    Stdio.Out("option name " + d.Name + " type spin default " + d.Def
+                    block.Add("option name " + d.Name + " type spin default " + d.Def
                               + " min " + d.Min + " max " + d.Max);
                 }
                 else
                 {
-                    Stdio.Out("option name " + d.Name + " type " + d.Type + " default " + d.Def);
+                    block.Add("option name " + d.Name + " type " + d.Type + " default " + d.Def);
                 }
             }
-            Stdio.Out(proto == "uci" ? "uciok" : "ucciok");
+            block.Add(proto == "uci" ? "uciok" : "ucciok");
+            Stdio.OutBlock(block.ToArray());
+
             double el = Clock.NowMs();
-            Log.Write("握手 " + proto + " 回复于 " + F0(el) + "ms（阈值 " + HandshakeDeadlineMs + "ms）");
+            handshakeMs = el;
+            Log.Write("握手 " + proto + " 回复于 " + F0(el) + "ms，整块 "
+                      + block.Count + " 行 / 累计写出 " + Stdio.OutBytes + " 字节（阈值 "
+                      + HandshakeDeadlineMs + "ms）");
             if (el > HandshakeDeadlineMs)
             {
                 Stdio.Err("[hunan] 握手耗时 " + F0(el) + "ms，若 GUI 判超时请检查杀软或改用目录版");
@@ -1551,6 +1619,8 @@ namespace Hunan
                 if (!Stdio.TryReadLine(out raw)) break;
                 string line = raw.Trim();
                 if (line.Length == 0) continue;
+                lastCmdMs = Clock.NowMs();
+                lastCmd = line.Length > 60 ? line.Substring(0, 60) + "…" : line;
                 Log.Write(">> " + line);
                 double tCmd = Clock.NowMs();
                 try

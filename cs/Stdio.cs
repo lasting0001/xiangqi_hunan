@@ -1,20 +1,22 @@
 // 标准输入输出的严格管理：协议流绝不能被调试信息污染，也绝不能因编码崩掉。
 //
 // 与 Python 版的对应关系（xq/uci_engine.py 的 setup_stdio / input_lines / out / log）：
-//   * 输出固定 UTF-8 无 BOM，行尾一律 "\r\n"
-//       —— 这一条是 v2.0.2 的关键修复。Python 的 sys.stdout 在 Windows 上是文本模式，
-//          写 "\n" 会被翻译成 "\r\n"；C# 版直接写裸流字节，只有 "\n"。国产棋软里
-//          不少是 Delphi/VC 手写管道读取，按 #13#10 切行，收到只有 "\n" 的流会认为
-//          "一行都没结束"，于是 ucciok / readyok / bestmove 全都看不见，
-//          最终报「引擎未在预期时间内响应」。CRLF 是唯一两头都能吃的行尾。
+//   * 输出固定 UTF-8 无 BOM，行尾一律 "\r\n"（Python 的文本模式在 Windows 上就是 CRLF）
+//   * 输出走 WriteFile 直写标准句柄，并把"实际写了多少字节"记进日志——
+//     这样"GUI 没反应"到底是没写出去、还是写出去 GUI 没读，日志能分开
 //   * 输出失败（管道已断）立刻退出，由 Job Object 连带收掉引擎子进程
 //   * 输入逐行嗅探：先按 UTF-8 严格解码，失败退到本机 ANSI（中文 Windows 是 GBK/936）；
 //     再剥掉 BOM 与 NUL（有的 GUI 会写 BOM，UTF-16LE 的纯 ASCII 命令剥完 NUL 也能用）
-//   * 调试信息只走 stderr + 日志文件
+//   * 诊断默认只进日志文件：有的 GUI 会把 stderr 并进 stdout，多写一行就可能把协议流搅乱。
+//     需要 stderr 时设 HUNAN_VERBOSE=1。
+//   * 启动时把三个标准句柄的类型（pipe / char / console / disk）记下来，
+//     这是判断"我们写的东西到底进了哪根管子"最直接的证据。
 
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
 using System.Text;
 
 namespace Hunan
@@ -27,7 +29,54 @@ namespace Hunan
         private static Stream stdout;
         private static Encoding fallback;
         private static IEnumerator<string> lines;
-        private static bool firstLineLogged;
+        private static bool firstChunkLogged;
+        private static bool verbose;
+        private static bool verboseRead;
+        private static long outBytes;
+        private static IntPtr outHandle;
+        private static bool outHandleReady;
+
+        /// <summary>
+        /// 协议流行尾。默认 CRLF（Python 版在 Windows 上就是这个）。
+        /// 少数 GUI 是按 "\n" 切完直接做字符串相等比较的，那样 "uciok\r" 就不等于 "uciok"，
+        /// 所以留一个可切换的口子：HUNAN_EOL=lf，或由握手重试自动翻转（见 Sampler）。
+        /// </summary>
+        public static string Eol = "\r\n";
+
+        // ---------------- Win32：句柄诊断 + 直写 ----------------
+        private const int STD_INPUT_HANDLE = -10;
+        private const int STD_OUTPUT_HANDLE = -11;
+        private const int STD_ERROR_HANDLE = -12;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GetStdHandle(int nStdHandle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool WriteFile(IntPtr hFile, byte[] lpBuffer, uint nBytesToWrite,
+                                             out uint lpNumberOfBytesWritten, IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint GetFileType(IntPtr hFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetHandleInformation(IntPtr hObject, out uint lpdwFlags);
+
+        private static bool Verbose
+        {
+            get
+            {
+                if (!verboseRead)
+                {
+                    verboseRead = true;
+                    string v = Environment.GetEnvironmentVariable("HUNAN_VERBOSE");
+                    verbose = !string.IsNullOrEmpty(v) && v != "0" && v != "false" && v != "off";
+                }
+                return verbose;
+            }
+        }
 
         public static void Init()
         {
@@ -49,45 +98,182 @@ namespace Hunan
             {
                 stdout = null;
             }
+
+            string eol = (Environment.GetEnvironmentVariable("HUNAN_EOL") ?? "").Trim().ToLowerInvariant();
+            if (eol == "lf" || eol == "unix") Eol = "\n";
+            else if (eol == "crlf" || eol == "dos") Eol = "\r\n";
+
+            // 句柄体检：GUI 到底给了我们什么管子。pipe = 正常；char/console = 写进控制台
+            // 屏幕了（GUI 永远收不到）；invalid = 没给。
+            Log.Write("stdio " + HandleInfo(STD_INPUT_HANDLE, "in") + " "
+                      + HandleInfo(STD_OUTPUT_HANDLE, "out") + " "
+                      + HandleInfo(STD_ERROR_HANDLE, "err")
+                      + " verbose=" + (Verbose ? "1" : "0")
+                      + " eol=" + (Eol == "\n" ? "lf" : "crlf"));
         }
 
+        /// <summary>
+        /// 决定协议往哪根管子写。正常情况 stdout 就是管道；
+        /// 万一 GUI 只把 stderr 接成管道（stdout 给了控制台），这里自动改走 stderr——
+        /// 否则我们写进控制台屏幕，GUI 永远等不到 ucciok。
+        /// </summary>
+        private static IntPtr OutHandle()
+        {
+            if (outHandleReady) return outHandle;
+            outHandleReady = true;
+            IntPtr h = IntPtr.Zero;
+            try
+            {
+                h = GetStdHandle(STD_OUTPUT_HANDLE);
+                if (GetFileType(h) == 3)          // FILE_TYPE_PIPE
+                {
+                    outHandle = h;
+                    return outHandle;
+                }
+                IntPtr e = GetStdHandle(STD_ERROR_HANDLE);
+                if (GetFileType(e) == 3)
+                {
+                    Log.Write("stdout 不是管道，改用 stderr 管道输出协议");
+                    outHandle = e;
+                    return outHandle;
+                }
+                outHandle = h;
+            }
+            catch (Exception)
+            {
+                outHandle = h;
+            }
+            return outHandle;
+        }
+
+        private static string HandleInfo(int which, string name)
+        {
+            try
+            {
+                IntPtr h = GetStdHandle(which);
+                if (h == IntPtr.Zero) return name + "=null";
+                if (h == new IntPtr(-1)) return name + "=invalid";
+                uint t = GetFileType(h);
+                string ts;
+                if (t == 1) ts = "disk";
+                else if (t == 2) ts = "char";
+                else if (t == 3) ts = "pipe";
+                else ts = "type" + t;
+                uint mode;
+                bool console = GetConsoleMode(h, out mode);
+                uint flags;
+                bool inherit = GetHandleInformation(h, out flags);
+                return name + "=0x" + h.ToInt64().ToString("x") + "/" + ts
+                       + (console ? "/console" : "") + (inherit ? "/inherit" : "/private");
+            }
+            catch (Exception e)
+            {
+                return name + "=err:" + e.GetType().Name;
+            }
+        }
+
+        // ---------------- 输出 ----------------
         /// <summary>协议流唯一出口。行尾固定 CRLF（见文件头说明，这是兼容性的底线）。</summary>
         public static void Out(string line)
         {
-            try
+            OutBlock(new string[] { line });
+        }
+
+        /// <summary>
+        /// 一次 WriteFile 写完整块。握手（id/option/uciok 十几行）用它：
+        /// 有些 GUI 发完命令只读一次，按行分十几次写它可能只拿到头几行。
+        /// </summary>
+        public static void OutBlock(string[] block)
+        {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < block.Length; i++)
             {
-                if (stdout == null) stdout = Console.OpenStandardOutput();
-                byte[] b = Utf8NoBom.GetBytes(line + "\r\n");
-                lock (Sync)
-                {
-                    stdout.Write(b, 0, b.Length);
-                    stdout.Flush();
-                }
+                sb.Append(block[i]);
+                sb.Append(Eol);
             }
-            catch (Exception)
+            byte[] b = Utf8NoBom.GetBytes(sb.ToString());
+            if (!RawWrite(b))
             {
-                // GUI 已经关掉管道，直接安静退出（子进程由 Job 对象连带清理）
                 Log.Write("stdout 管道已断，退出");
                 Environment.Exit(0);
             }
-            Log.Write("<< " + line);
+            for (int i = 0; i < block.Length; i++) Log.Write("<< " + block[i]);
         }
 
+        private static bool RawWrite(byte[] b)
+        {
+            lock (Sync)
+            {
+                IntPtr h = OutHandle();
+                if (h != IntPtr.Zero && h != new IntPtr(-1))
+                {
+                    try
+                    {
+                        uint wrote;
+                        if (WriteFile(h, b, (uint)b.Length, out wrote, IntPtr.Zero))
+                        {
+                            Interlocked.Add(ref outBytes, wrote);
+                            if (wrote != b.Length)
+                            {
+                                Log.Write("stdout 只写出 " + wrote + "/" + b.Length + " 字节");
+                            }
+                            return true;
+                        }
+                        int err = Marshal.GetLastWin32Error();
+                        Log.Write("WriteFile 失败 err=" + err + "（共写出 " + outBytes + " 字节）");
+                        return false;
+                    }
+                    catch (Exception e)
+                    {
+                        Log.Write("WriteFile 异常 " + e.GetType().Name + ": " + e.Message);
+                        return false;
+                    }
+                }
+
+                // 拿不到句柄时退回托管流
+                try
+                {
+                    if (stdout == null) stdout = Console.OpenStandardOutput();
+                    stdout.Write(b, 0, b.Length);
+                    stdout.Flush();
+                    Interlocked.Add(ref outBytes, b.Length);
+                    return true;
+                }
+                catch (Exception e)
+                {
+                    Log.Write("stdout 写入异常 " + e.GetType().Name + ": " + e.Message);
+                    return false;
+                }
+            }
+        }
+
+        /// <summary>累计写进协议管道的字节数（诊断用：证明字节确实离开了进程）。</summary>
+        public static long OutBytes
+        {
+            get { return Interlocked.Read(ref outBytes); }
+        }
+
+        /// <summary>诊断信息。默认只进日志：有的 GUI 把 stderr 并进 stdout，多写一行就可能
+        /// 把 ucciok 前后的协议流搅乱，所以 stderr 要显式 HUNAN_VERBOSE=1 才写。</summary>
         public static void Err(string msg)
         {
-            try
+            if (Verbose)
             {
-                Stream s = Console.OpenStandardError();
-                byte[] b = Utf8NoBom.GetBytes(msg + "\r\n");
-                s.Write(b, 0, b.Length);
-                s.Flush();
-            }
-            catch (Exception)
-            {
+                try
+                {
+                    Stream s = Console.OpenStandardError();
+                    byte[] b = Utf8NoBom.GetBytes(msg + Eol);
+                    s.Write(b, 0, b.Length);
+                    s.Flush();
+                }
+                catch (Exception)
+                {
+                }
             }
             Log.Write("!! " + msg);
         }
 
+        // ---------------- 输入 ----------------
         public static bool TryReadLine(out string line)
         {
             if (lines == null) lines = Lines().GetEnumerator();
@@ -136,8 +322,9 @@ namespace Hunan
             {
                 s = Console.OpenStandardInput();
             }
-            catch (Exception)
+            catch (Exception e)
             {
+                Log.Write("stdin 打开失败 " + e.GetType().Name + ": " + e.Message);
                 yield break;
             }
 
@@ -150,11 +337,23 @@ namespace Hunan
                 {
                     n = s.Read(buf, 0, buf.Length);
                 }
-                catch (Exception)
+                catch (Exception e)
                 {
+                    Log.Write("stdin 读取异常 " + e.GetType().Name + ": " + e.Message);
                     break;
                 }
-                if (n <= 0) break;
+                if (n <= 0)
+                {
+                    Log.Write("stdin 读到 EOF");
+                    break;
+                }
+                if (!firstChunkLogged)
+                {
+                    // GUI 发的是 UTF-8 / GBK / UTF-16、有没有 BOM、是不是压根没发换行，
+                    // 看这一行 hex 就知道（最多 64 字节）。
+                    firstChunkLogged = true;
+                    Log.Write("stdin 首个数据块 " + n + " 字节 hex=" + Hex(buf, n));
+                }
                 for (int i = 0; i < n; i++)
                 {
                     byte c = buf[i];
@@ -180,13 +379,6 @@ namespace Hunan
         {
             byte[] b = ms.ToArray();
             if (b.Length == 0) return "";
-            if (!firstLineLogged)
-            {
-                // 只记第一行原始字节：GUI 到底发的是 UTF-8 / GBK / UTF-16、有没有 BOM，
-                // 看这一行 hex 就一清二楚（排查"引擎没反应"最快的证据）。
-                firstLineLogged = true;
-                Log.Write("stdin 首行 " + b.Length + " 字节 hex=" + Hex(b));
-            }
             string s;
             try
             {
@@ -213,9 +405,9 @@ namespace Hunan
             return sb.ToString();
         }
 
-        private static string Hex(byte[] b)
+        private static string Hex(byte[] b, int n)
         {
-            int n = b.Length > 64 ? 64 : b.Length;
+            if (n > 64) n = 64;
             StringBuilder sb = new StringBuilder(n * 2);
             for (int i = 0; i < n; i++) sb.Append(b[i].ToString("x2"));
             return sb.ToString();

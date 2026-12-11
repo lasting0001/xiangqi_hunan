@@ -277,6 +277,86 @@ namespace Hunan
             return exe;
         }
 
+        // ---------------- 父进程（谁在调用我们） ----------------
+        private const uint TH32CS_SNAPPROCESS = 0x00000002;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct PROCESSENTRY32W
+        {
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+
+        /// <summary>
+        /// 父进程名 + pid。GUI 报「未响应」时，日志里有这一行就能直接知道是哪个棋软在调用，
+        /// 不必再猜。
+        /// </summary>
+        public static string ParentProcess()
+        {
+            try
+            {
+                int me = Process.GetCurrentProcess().Id;
+                IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+                if (snap == IntPtr.Zero || snap == new IntPtr(-1)) return "(未知)";
+                try
+                {
+                    PROCESSENTRY32W pe = new PROCESSENTRY32W();
+                    pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+                    if (!Process32FirstW(snap, ref pe)) return "(未知)";
+                    uint parent = 0;
+                    do
+                    {
+                        if ((int)pe.th32ProcessID == me)
+                        {
+                            parent = pe.th32ParentProcessID;
+                            break;
+                        }
+                    }
+                    while (Process32NextW(snap, ref pe));
+                    if (parent == 0) return "(无)";
+
+                    pe = new PROCESSENTRY32W();
+                    pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+                    if (!Process32FirstW(snap, ref pe)) return "pid=" + parent;
+                    do
+                    {
+                        if (pe.th32ProcessID == parent)
+                        {
+                            return pe.szExeFile + " (pid " + parent + ")";
+                        }
+                    }
+                    while (Process32NextW(snap, ref pe));
+                    return "pid=" + parent;
+                }
+                finally
+                {
+                    CloseHandle(snap);
+                }
+            }
+            catch (Exception e)
+            {
+                return "(读取失败 " + e.GetType().Name + ")";
+            }
+        }
+
         // ---------------- Job Object ----------------
         private const int JobObjectExtendedLimitInformation = 9;
         private const uint JobObjectLimitKillOnJobClose = 0x2000;

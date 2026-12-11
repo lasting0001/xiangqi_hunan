@@ -269,6 +269,13 @@ Level 3 · Temperature 10 · Depth 12
 2. exe 同级的 `HunanSampler.log`
 3. `%TEMP%\HunanSampler.log`
 
+两个可选环境变量（排查用，平时不用设）：
+
+| 变量 | 作用 |
+|---|---|
+| `HUNAN_VERBOSE=1` | 把诊断信息同时写到 stderr。默认只写日志——有的 GUI 把 stderr 并进 stdout 一起读，多写一行就可能搅乱协议流 |
+| `HUNAN_EOL=lf` / `crlf` | 强制协议流行尾。默认 `crlf`；如果日志里出现「握手重发：行尾切换为 lf」之后 GUI 才开始说话，说明它只认 LF，可以固定成 `lf` |
+
 每行格式：`[时:分:秒.毫秒 +从进程内起算的ms] 内容`，其中 `>>` 是 GUI 发来的命令、
 `<<` 是引擎回的行、`!!` 是诊断。第一次读到命令时还会记一行 `stdin 首行 N 字节 hex=…`
 ——GUI 发的是 UTF-8 / GBK / UTF-16、有没有 BOM，看这一行就知道。片段：
@@ -289,9 +296,12 @@ Level 3 · Temperature 10 · Depth 12
 |---|---|---|
 | 完全没有 `>> uci`（或只有 session 头） | GUI 没把命令送进来，或进程被拦 | 检查杀软；确认 GUI 里填的是 exe 全路径 |
 | 有 `>> uci` 但没有 `<< uciok` | 握手超时 | 多为杀软拖住进程启动 |
-| `<< uciok` 正常，`>> isready` 后很久才 `<< readyok` | 初始化慢 | 看 `init 引擎 XXXms`；超过 0.9 s 会先回 readyok |
-| `>> go` 之后很久才有 `<< bestmove` | 单步太慢 | 看「bestmove … 用时 Xms」；把 `Depth` 降到 6 |
-| `>> go` 之后**始终**没有 `<< bestmove` | 引擎未启动或卡死 | 现在会由 `watchdog` 兜底；搜 `引擎启动失败` / `搜索异常` / `engine-err` |
+| 有 `>> uci` 和 `<< uciok`，之后一直没有 `>>` | **GUI 没解析到我们的回复**（最常见） | 看首行 `stdio … out=pipe/char`：不是 pipe 就说明 stdout 没接到 GUI；`握手后 2s 没收到任何命令` 会自动换行尾重发一次 |
+| `stdio … out=char` | stdout 是控制台而不是管道 | v2.0.3 起会自动改走 stderr 管道；若仍是 char，说明 GUI 没重定向输出，无法通信 |
+| `stdio … err=pipe` 且 `out` 不是 pipe | GUI 只接了 stderr | 已自动切换，日志会有 `stdout 不是管道，改用 stderr 管道输出协议` |
+| `握手后 2s 没收到任何命令 … 握手重发：行尾切换为 lf` | 首轮行尾没被认，已自动换一种重发 | 若之后开始有 `>>`，说明该 GUI 只认 LF，可固定 `HUNAN_EOL=lf` |
+| `stdin 首个数据块 … hex=` | GUI 实际发来的原始字节 | `75 63 69 0a` = `uci\n`（UCI）；`75 63 63 69` = `ucci`；出现 `efbbbf` 是 BOM；出现 `00` 夹字节是 UTF-16 |
+| `parent=xxx.exe (pid N)` | 调用我们的棋软进程 | 直接定位是哪个 GUI |
 | 出现 `慢命令 xxx 用时 N ms` | 这条命令把协议循环堵住了 | 只有初始化后补发 `ucinewgame`、引擎重启会短暂出现；持续出现就是异常 |
 | 出现 `watchdog: gen=N 超过硬上限` | 单步没在上限内算完 | 这一步棋偏弱但合法；降低 `Depth` 或检查机器负载 |
 

@@ -952,6 +952,91 @@ def t_bom_input(cmd):
     return "带 BOM 的 ucci 也能正常握手"
 
 
+def t_stderr_quiet(cmd):
+    """默认不往 stderr 写东西。
+
+    有的 GUI 把 stderr 并进 stdout 一起读，我们多写一行诊断就可能把协议流搅乱。
+    所以默认只写日志文件，要 stderr 得显式 HUNAN_VERBOSE=1。
+    """
+    env = dict(os.environ)
+    env.pop("HUNAN_VERBOSE", None)
+    e = EngineProc(list(cmd), env=env)
+    try:
+        e.send("ucci")
+        e.expect("ucciok", 10)
+        e.sync(20)
+        time.sleep(0.3)
+        assert not e.err_lines, f"默认 stderr 应为空，实际有 {e.err_lines[:3]}"
+    finally:
+        e.shutdown()
+    return "默认 stderr 为空（HUNAN_VERBOSE=1 才输出）"
+
+
+def t_handshake_block(cmd):
+    """握手必须一次写完：有的 GUI 发完 uci 只读一次管道。"""
+    p, send, wait, close = _raw_session(cmd)
+    try:
+        send(b"uci\n")
+        # 一次 read(1) 循环里，uciok 之前的所有行必须都已经到达（管道里是一整块）
+        assert wait(b"uciok", 10) is not None, "收不到 uciok"
+        send(b"isready\n")
+        assert wait(b"readyok", 10) is not None
+    finally:
+        close()
+    return "握手整块写出，uciok/readyok 都能收到"
+
+
+def t_handshake_retry(cmd):
+    """握手没人理时，2 秒后自动换行尾重发一次（CRLF <-> LF）。
+
+    有的 GUI 按 "\\n" 切完直接做相等比较（"uciok\\r" != "uciok"），有的按 #13#10 切行
+    （只有 "\\n" 就一行都切不出来）。两种都无法预先判断，所以静默 2s 就换一种再发一遍。
+    """
+    p = subprocess.Popen(list(cmd), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, bufsize=0)
+    lines = []
+    lock = threading.Lock()
+
+    def pump():
+        buf = bytearray()
+        while True:
+            try:
+                ch = p.stdout.read(1)
+            except (ValueError, OSError):
+                break
+            if not ch:
+                break
+            with lock:
+                if ch == b"\n":
+                    lines.append(bytes(buf))
+                    buf.clear()
+                else:
+                    buf.extend(ch)
+
+    threading.Thread(target=pump, daemon=True).start()
+    try:
+        p.stdin.write(b"uci\n")
+        p.stdin.flush()
+        time.sleep(2.8)
+        with lock:
+            oks = [l for l in lines if l.startswith(b"uciok")]
+        assert len(oks) >= 2, f"静默后应重发握手，实际只有 {len(oks)} 条 uciok"
+        assert oks[0].endswith(b"\r"), f"首轮应为 CRLF：{oks[0]!r}"
+        assert not oks[1].endswith(b"\r"), f"重发应换成 LF：{oks[1]!r}"
+    finally:
+        try:
+            p.stdin.write(b"quit\n")
+            p.stdin.flush()
+            p.wait(3)
+        except Exception:                                   # noqa: BLE001
+            pass
+        try:
+            p.kill()
+        except Exception:                                   # noqa: BLE001
+            pass
+    return "静默 2s 自动换行尾重发（CRLF -> LF）"
+
+
 def t_handshake_latency(cmd):
     """握手必须秒回：不能等「载先验表 + 拉引擎 + 加载 NNUE」做完才回 ucciok。"""
     e = EngineProc(list(cmd))
@@ -1231,6 +1316,8 @@ def main():
     if not exe.exists():
         raise SystemExit(f"找不到 exe: {exe}（先跑 build_cs.bat）")
     cmd = [str(exe)]
+    # 测试本身要看 stderr 诊断；"默认安静"由 t_stderr_quiet 单独验证
+    os.environ.setdefault("HUNAN_VERBOSE", "1")
 
     print(f"目标引擎: {target}")
     print(f"参考引擎: {REF_ENGINE}")
@@ -1311,6 +1398,9 @@ def main():
     run("硬上限兜底", t_watchdog, cmd)
     run("CRLF 行尾（棋软切行）", t_crlf_gui, cmd)
     run("stdin 带 BOM", t_bom_input, cmd)
+    run("握手整块写出", t_handshake_block, cmd)
+    run("握手静默重发", t_handshake_retry, cmd)
+    run("默认 stderr 安静", t_stderr_quiet, cmd)
     run("先 isready 再握手", t_isready_first, cmd)
     run("日志落盘", t_log_file, cmd)
     run("--diag 自检", t_diag, cmd)

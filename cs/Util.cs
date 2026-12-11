@@ -123,6 +123,7 @@ namespace Hunan
             Write(new string('=', 72));
             Write("session pid=" + Process.GetCurrentProcess().Id
                   + " argv=" + (argv == null ? "[]" : string.Join(" ", argv)));
+            Write("parent=" + Win.ParentProcess());
             Write("cwd=" + Environment.CurrentDirectory);
             Write("mode=csharp app_dir=" + Win.AppDir());
             Write("exe=" + Win.ExePath());
