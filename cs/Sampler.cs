@@ -44,7 +44,7 @@ namespace Hunan
     internal sealed class Sampler
     {
         public const string Name = "Hunan Sampler";
-        public const string Version = "2.0.1";
+        public const string Version = "2.0.2";
         public const string Author = "xiangqi_hunan";
 
         // 握手必须在 GUI 的超时窗口内回，所以重活全部丢到后台线程

@@ -861,6 +861,97 @@ def t_watchdog(cmd):
     return f"硬上限 250ms -> {ms:.0f}ms 回 {mv}，无重复 bestmove，后续正常"
 
 
+def _raw_session(cmd):
+    """起一个二进制会话：只按 CRLF 切行，模拟 Delphi/VC 手写管道读取的棋软。"""
+    p = subprocess.Popen(list(cmd), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, bufsize=0)
+    buf = bytearray()
+    lines = []
+    lock = threading.Lock()
+
+    def pump():
+        while True:
+            try:
+                chunk = p.stdout.read(1)
+            except (ValueError, OSError):
+                break
+            if not chunk:
+                break
+            with lock:
+                if chunk == b"\n":
+                    lines.append(bytes(buf))
+                    buf.clear()
+                else:
+                    buf.extend(chunk)
+
+    threading.Thread(target=pump, daemon=True).start()
+
+    def send(data):
+        p.stdin.write(data)
+        p.stdin.flush()
+
+    def wait(prefix, timeout):
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            with lock:
+                for raw in list(lines):
+                    if raw.startswith(prefix):
+                        return raw
+            time.sleep(0.01)
+        return None
+
+    def close():
+        try:
+            send(b"quit\n")
+            p.wait(3)
+        except Exception:                                   # noqa: BLE001
+            pass
+        try:
+            p.kill()
+        except Exception:                                   # noqa: BLE001
+            pass
+
+    return p, send, wait, close
+
+
+def t_crlf_gui(cmd):
+    """按 #13#10 切行的棋软必须能正常对话。
+
+    v2.0.1 及以前 stdout 只写 "\\n"。Python 版是文本模式，写 "\\n" 会被翻译成 "\\r\\n"，
+    所以一直没暴露；C# 版直接写裸流，国产棋软里按 #13#10 切行的那批就"一行都收不到"，
+    ucciok / readyok / bestmove 全看不见 —— 表现正是「引擎未在预期时间内响应」。
+    """
+    p, send, wait, close = _raw_session(cmd)
+    try:
+        send(b"ucci\n")
+        raw = wait(b"ucciok", 10)
+        assert raw is not None, "只按 CRLF 切行的 GUI 收不到 ucciok"
+        assert raw.endswith(b"\r"), f"ucciok 行尾没有 CR：{raw!r}"
+        send(b"isready\n")
+        assert wait(b"readyok", 10) is not None, "收不到 readyok"
+        send(b"position startpos\n")
+        send(b"go depth 6\n")
+        bm = wait(b"bestmove", 20)
+        assert bm is not None, "收不到 bestmove"
+        assert bm.endswith(b"\r"), f"bestmove 行尾没有 CR：{bm!r}"
+    finally:
+        close()
+    return "只按 CRLF 切行也能收到 ucciok / readyok / bestmove"
+
+
+def t_bom_input(cmd):
+    """有的 GUI 往 stdin 写 UTF-8 BOM：不能把首条命令吃掉。"""
+    p, send, wait, close = _raw_session(cmd)
+    try:
+        send(b"\xef\xbb\xbfucci\n")
+        assert wait(b"ucciok", 10) is not None, "带 BOM 的 ucci 被当成未知命令"
+        send(b"isready\n")
+        assert wait(b"readyok", 10) is not None
+    finally:
+        close()
+    return "带 BOM 的 ucci 也能正常握手"
+
+
 def t_handshake_latency(cmd):
     """握手必须秒回：不能等「载先验表 + 拉引擎 + 加载 NNUE」做完才回 ucciok。"""
     e = EngineProc(list(cmd))
@@ -1218,6 +1309,8 @@ def main():
     run("初始化中 go", t_go_before_ready, cmd)
     run("ucinewgame 早到", t_newgame_before_ready, cmd)
     run("硬上限兜底", t_watchdog, cmd)
+    run("CRLF 行尾（棋软切行）", t_crlf_gui, cmd)
+    run("stdin 带 BOM", t_bom_input, cmd)
     run("先 isready 再握手", t_isready_first, cmd)
     run("日志落盘", t_log_file, cmd)
     run("--diag 自检", t_diag, cmd)
