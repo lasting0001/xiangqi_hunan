@@ -91,11 +91,21 @@ namespace Hunan
         {
             string env = Environment.GetEnvironmentVariable("XIANGQI_ENGINE_DIR");
             if (!string.IsNullOrEmpty(env) && HasExe(env)) return env;
-            string app = AppDir();
-            for (int i = 0; i < EngineDirNames.Length; i++)
+
+            // 先看 exe 同级，再逐级向上找两级：这样 dist_cs\HunanSampler.exe 也能
+            // 命中仓库根的 引擎\Duffish3\，本地测试不必额外设环境变量。
+            // 发布版把 engine\ 放在 exe 同级，第一轮就命中，不会往上找。
+            string dir = AppDir();
+            for (int up = 0; up < 3 && !string.IsNullOrEmpty(dir); up++)
             {
-                string cand = Path.Combine(app, EngineDirNames[i].Replace('/', Path.DirectorySeparatorChar));
-                if (HasExe(cand)) return cand;
+                for (int i = 0; i < EngineDirNames.Length; i++)
+                {
+                    string cand = Path.Combine(dir, EngineDirNames[i].Replace('/', Path.DirectorySeparatorChar));
+                    if (HasExe(cand)) return cand;
+                }
+                DirectoryInfo parent = Directory.GetParent(dir);
+                if (parent == null) break;
+                dir = parent.FullName;
             }
             return null;
         }

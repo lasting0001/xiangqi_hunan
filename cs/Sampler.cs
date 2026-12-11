@@ -290,6 +290,14 @@ namespace Hunan
                 Prior = new Hunan.Book();
                 return;
             }
+            bool auto = string.IsNullOrEmpty(path) || path == "auto";
+            if (!auto && !System.IO.File.Exists(path))
+            {
+                // 显式指定的文件不存在：告警并关闭先验层，不偷偷换成内置表
+                Stdio.Err("[hunan] 棋谱先验文件不存在: " + path + "，先验层关闭");
+                Prior = new Hunan.Book();
+                return;
+            }
             try
             {
                 Prior = Hunan.Book.Load(path);

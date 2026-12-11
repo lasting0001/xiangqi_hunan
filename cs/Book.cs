@@ -28,13 +28,18 @@ namespace Hunan
             get { return Keys != null && States > 0; }
         }
 
-        /// <summary>优先 exe 同级 data/book.bin，其次内置资源 book.bin.gz。</summary>
+        /// <summary>
+        /// 优先 exe 同级 data/book.bin，其次内置资源 book.bin.gz。
+        /// 显式指定了路径却不存在时**不**回落到内置表——那是调用方明确指了另一个文件，
+        /// 静默换成内置表会让人以为加载成功了（Python 版同样处理）。
+        /// </summary>
         public static Book Load(string explicitPath)
         {
             Book b = new Book();
 
+            bool auto = string.IsNullOrEmpty(explicitPath) || explicitPath == "auto";
             string path = explicitPath;
-            if (string.IsNullOrEmpty(path) || path == "auto")
+            if (auto)
             {
                 path = Path.Combine(Win.DataDir(), "book.bin");
                 if (!File.Exists(path)) path = null;
@@ -47,6 +52,12 @@ namespace Hunan
                     b.ReadFrom(fs);
                 }
                 b.Source = path;
+                return b;
+            }
+
+            if (!auto)
+            {
+                b.Source = null;
                 return b;
             }
 
