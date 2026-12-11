@@ -1,11 +1,13 @@
 #!/usr/bin/env python
-"""Hunan Sampler 协议全面测试（对打包后的 exe 跑，也可对源码跑）。
+"""Hunan Sampler 协议全面测试（对 C# 版 exe 跑）。
 
 用法：
-    python tools/test_engine.py                        # 测 dist/HunanSampler.exe
-    python tools/test_engine.py --exe dist/HunanSampler/HunanSampler.exe
-    python tools/test_engine.py --python               # 测 python -m xq.uci_engine
+    python tools/test_engine.py                                  # 测 dist_cs/HunanSampler.exe
+    python tools/test_engine.py --exe build/pkgtest/HunanSampler.exe
+    python tools/test_engine.py --fast                            # 跳过慢用例
 
+着法合法性由 xq/board.py 独立校验（它是 Python 参考实现，只留棋盘这一层，
+与 C# 的 Board.cs 互为对拍）；参考最优着直接驱动 Duffish3 取，不依赖 Python 版封装。
 覆盖：
     握手（UCI/UCCI）、选项清单与默认值、isready、
     startpos / FEN / 带着法局面、着法合法性（用本仓库棋盘独立校验）、
@@ -36,7 +38,7 @@ sys.path.insert(0, str(ROOT))
 
 from xq.board import Board, FILES  # noqa: E402
 
-DEFAULT_EXE = ROOT / "dist" / "HunanSampler.exe"
+DEFAULT_EXE = ROOT / "dist_cs" / "HunanSampler.exe"
 REF_ENGINE = ROOT / "引擎" / "Duffish3" / "Duffish3_bmi2.exe"
 
 # stdout 只允许这些行，出现别的说明调试信息污染了协议流
@@ -417,18 +419,27 @@ def t_repeat_ban(e):
     return f"关闭→{mv_off}，开启→{mv_on}（重复 {times} 次 < 3）"
 
 
-def t_repeat_ban_logic():
-    """不起引擎，直接验 _repeat_ban 的边界：N=3 禁、N=4 放、N=0 关。"""
-    from xq.uci_engine import Sampler
-    s = Sampler()
-    bd = Board.from_fen(PERP_FEN)
-    for m in PERP_CYCLE.split():
-        bd.apply_uci(m)
-    assert s._repeat_ban(bd, PERP_REPEAT_MOVE, 3), "N=3 时该着应被判违规"
-    assert not s._repeat_ban(bd, PERP_REPEAT_MOVE, 4), "N=4 时第 3 次重复应放行"
-    assert not s._repeat_ban(bd, PERP_REPEAT_MOVE, 0), "N=0 应关闭禁令"
-    assert not s._repeat_ban(bd, "f1b1", 3), "没有造成重复的着法不该被禁"
-    return "N=3 禁 / N=4 放 / N=0 关 / 新着放行"
+def t_repeat_ban_boundary(e):
+    """RepeatBan 边界：N=4 放行第 3 次重复、N=3 禁止、N=0 关闭。
+
+    原来是直接 import Python 版的 Sampler 调 _repeat_ban 测边界；Python 运行时
+    已随 v2.0 移除，改成驱动 exe 跑三种 N，验的是产品行为而不是某份代码。
+    """
+    out = {}
+    for n in (4, 3, 0):
+        e.send("ucinewgame")
+        e.sync()
+        e.send(f"setoption name RepeatBan value {n}")
+        e.sync()
+        e.send(f"position fen {PERP_FEN} moves {PERP_CYCLE}")
+        mv, _ = go_and_wait(e, "go depth 6", 30)
+        out[n] = mv
+    assert out[4] == PERP_REPEAT_MOVE, \
+        f"N=4 时应放行第 3 次重复 {PERP_REPEAT_MOVE}，实际 {out[4]}"
+    assert out[3] != PERP_REPEAT_MOVE, f"N=3 时仍走了 {PERP_REPEAT_MOVE}"
+    assert out[0] == PERP_REPEAT_MOVE, \
+        f"N=0 时应关闭禁令，实际 {out[0]}"
+    return f"N=4→{out[4]} / N=3→{out[3]} / N=0→{out[0]}"
 
 
 def t_history_rebuild(e):
@@ -951,39 +962,88 @@ def t_time_no_budget(e):
 # --------------------------------------------------------------------------
 # 主流程
 # --------------------------------------------------------------------------
+def ref_engine_probe(fen, depth=6, multipv=8):
+    """直接驱动参考引擎，返回 (bestmove, 该局面 MultiPV 候选首着集合)。
+
+    不依赖 Python 版封装——那部分已随 v2.0 移到 python-runtime 分支。
+    """
+    if not REF_ENGINE.exists():
+        return None, set()
+    p = subprocess.Popen([str(REF_ENGINE)], cwd=str(REF_ENGINE.parent),
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                         errors="replace", bufsize=1)
+    q = queue.Queue()
+
+    def pump():
+        for line in p.stdout:
+            q.put(line.rstrip())
+        q.put(None)
+
+    threading.Thread(target=pump, daemon=True).start()
+
+    def send(c):
+        p.stdin.write(c + "\n")
+        p.stdin.flush()
+
+    def wait(token, timeout=60):
+        got, end = [], time.time() + timeout
+        while time.time() < end:
+            try:
+                line = q.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if line is None:
+                break
+            got.append(line)
+            if line.startswith(token):
+                return got
+        return got
+
+    try:
+        send("uci")
+        wait("uciok")
+        send(f"setoption name MultiPV value {multipv}")
+        send("isready")
+        wait("readyok")
+        send(f"position fen {fen}")
+        send(f"go depth {depth}")
+        best, cands = None, set()
+        for line in wait("bestmove"):
+            if line.startswith("bestmove"):
+                parts = line.split()
+                if len(parts) > 1:
+                    best = parts[1]
+            elif " pv " in line:
+                cands.add(line.split(" pv ")[1].split()[0])
+        return best, cands
+    finally:
+        try:
+            send("quit")
+            p.wait(timeout=3)
+        except Exception:                            # noqa: BLE001
+            p.kill()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=str(DEFAULT_EXE))
-    ap.add_argument("--python", action="store_true", help="改测源码模式 python -m xq.uci_engine")
     ap.add_argument("--fast", action="store_true", help="跳过复制到临时目录等慢用例")
     args = ap.parse_args()
 
-    if args.python:
-        cmd = [sys.executable, "-m", "xq.uci_engine"]
-        target = "python -m xq.uci_engine"
-    else:
-        exe = Path(args.exe).resolve()
-        target = str(exe)
-        if not exe.exists():
-            raise SystemExit(f"找不到 exe: {exe}（先跑 python tools/build_exe.py）")
-        cmd = [str(exe)]
+    exe = Path(args.exe).resolve()
+    target = str(exe)
+    if not exe.exists():
+        raise SystemExit(f"找不到 exe: {exe}（先跑 build_cs.bat）")
+    cmd = [str(exe)]
 
     print(f"目标引擎: {target}")
     print(f"参考引擎: {REF_ENGINE}")
     print("-" * 78)
 
-    # 参考最优着：直接用 Duffish3，depth 6 / MultiPV 1
-    ref_top = None
-    ref_cands = set()
-    if REF_ENGINE.exists():
-        from xq.uci import Engine as RawEngine
-        eng = RawEngine(multipv=1, timeout=60)
-        try:
-            ref_top = eng.bestmove(START_FEN, depth=6)
-            ref_cands = {c["move"] for c in
-                         eng.analyse(MATE_IN_1_FEN, depth=6, multipv=8)}
-        finally:
-            eng.close()
+    # 参考最优着：直接用 Duffish3，depth 6
+    ref_top, _ = ref_engine_probe(START_FEN, depth=6, multipv=1)
+    _, ref_cands = ref_engine_probe(MATE_IN_1_FEN, depth=6, multipv=8)
 
     results = []
 
@@ -1023,7 +1083,7 @@ def main():
     run("将死 + infinite", with_engine(t_mated_infinite))
     run("banmoves", with_engine(t_banmoves))
     run("重复禁令", with_engine(t_repeat_ban))
-    run("重复禁令边界", t_repeat_ban_logic)
+    run("重复禁令边界", with_engine(t_repeat_ban_boundary))
     run("历史重建", with_engine(t_history_rebuild))
     run("非法着法容错", with_engine(t_illegal_move))
     run("垃圾命令容错", with_engine(t_junk_commands))
@@ -1055,7 +1115,7 @@ def main():
     run("--diag 自检", t_diag, cmd)
     run("双实例并行", t_two_instances, cmd)
     run("启动耗时", t_startup_time, cmd)
-    if not args.python and not args.fast:
+    if not args.fast:
         run("中文空格路径", t_chinese_path, Path(cmd[0]))
         run("无 Python 依赖", t_no_python, Path(cmd[0]))
 

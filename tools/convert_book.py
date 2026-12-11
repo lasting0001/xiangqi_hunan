@@ -203,7 +203,9 @@ def build_selftest(book):
 
 def main():
     if not BOOK_PKL.exists():
-        raise SystemExit("缺少 %s，请先跑 python -m xq.dataset" % BOOK_PKL)
+        raise SystemExit(
+            "缺少 %s。它是 Python 版（v1.5）的拟合产物，已随 v2.0 移出 main；\n"
+            "需要重新生成请切到 python-runtime 分支跑 python -m xq.dataset。" % BOOK_PKL)
     print("读取 %s ..." % BOOK_PKL)
     book = load_book()
     print("  %d 个局面" % len(book))
