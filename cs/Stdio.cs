@@ -16,6 +16,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.Threading;
 using System.Text;
 
@@ -66,6 +67,19 @@ namespace Hunan
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool DuplicateHandle(IntPtr hSourceProcessHandle, IntPtr hSourceHandle,
+                                                   IntPtr hTargetProcessHandle, out IntPtr lpTargetHandle,
+                                                   uint dwDesiredAccess, bool bInheritHandle, uint dwOptions);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool PeekNamedPipe(IntPtr hNamedPipe, IntPtr lpBuffer, uint nBufferSize,
+                                                 IntPtr lpBytesRead, out uint lpTotalBytesAvail,
+                                                 IntPtr lpBytesLeftThisMessage);
 
         private static bool Verbose
         {
@@ -122,6 +136,14 @@ namespace Hunan
                       + HandleInfo(STD_ERROR_HANDLE, "err")
                       + " verbose=" + (Verbose ? "1" : "0")
                       + " eol=" + (Eol == "\n" ? "lf" : "crlf"));
+        }
+
+        /// <summary>句柄快照（诊断用）：拉完子进程后再打一次，看协议管道有没有被动过。</summary>
+        public static string Snapshot()
+        {
+            return HandleInfo(STD_INPUT_HANDLE, "in") + " "
+                   + HandleInfo(STD_OUTPUT_HANDLE, "out") + " "
+                   + HandleInfo(STD_ERROR_HANDLE, "err");
         }
 
         private static void ClearInherit(int which, string name)
@@ -346,10 +368,31 @@ namespace Hunan
 
         private static IEnumerable<string> Lines()
         {
+            // 自己复制一份 stdin 句柄来读。
+            // Console.OpenStandardInput() 内部是 SafeFileHandle(ownsHandle:true)，
+            // 而 Process.StandardInput 会触发 Console.InputEncoding getter，在同一个
+            // 句柄值上再建一个拥有型流；任何一次终结/替换都可能把这根管道关掉——
+            // 管道一关，GUI 的写入就报 ERROR_NO_DATA，它的写通道直接死掉，
+            // 后续 position/go 全丢（现象正是"GUI 说发了、我们一个字节收不到"）。
+            // 复制一份自己持有，原句柄怎么被折腾都不影响读取，管道也始终有人读。
+            IntPtr hIn = GetStdHandle(STD_INPUT_HANDLE);
+            IntPtr hRead = hIn;
+            IntPtr dup;
+            if (DuplicateHandle(GetCurrentProcess(), hIn, GetCurrentProcess(), out dup,
+                                0, false, 2 /*DUPLICATE_SAME_ACCESS*/))
+            {
+                hRead = dup;
+                Log.Write("stdin 已复制句柄 0x" + dup.ToInt64().ToString("x"));
+            }
+            else
+            {
+                Log.Write("DuplicateHandle 失败 err=" + Marshal.GetLastWin32Error() + "，直接用原句柄");
+            }
+
             Stream s;
             try
             {
-                s = Console.OpenStandardInput();
+                s = new FileStream(new SafeFileHandle(hRead, true), FileAccess.Read, 4096, false);
             }
             catch (Exception e)
             {
@@ -357,19 +400,65 @@ namespace Hunan
                 yield break;
             }
 
+            // 管道就用 PeekNamedPipe 轮询：既能给心跳，又能在"GUI 说发了、我们收不到"时
+            // 直接看到管道里到底有没有字节（avail>0 说明数据到了但没读出来；avail=0 说明
+            // 对方根本没写进来）。不是管道（控制台）就退回阻塞读。
+            bool poll = GetFileType(hRead) == 3;
+            Log.Write("stdin 句柄 0x" + hRead.ToInt64().ToString("x") + (poll ? " 按管道轮询" : " 按阻塞读"));
+
             byte[] buf = new byte[65536];
             MemoryStream cur = new MemoryStream(256);
+            double lastBeat = Clock.NowMs();
             while (true)
             {
-                int n;
-                try
+                int n = 0;
+                bool got = false;
+                if (poll)
                 {
-                    n = s.Read(buf, 0, buf.Length);
+                    uint avail;
+                    if (!PeekNamedPipe(hRead, IntPtr.Zero, 0, IntPtr.Zero, out avail, IntPtr.Zero))
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        Log.Write("PeekNamedPipe 失败 err=" + err + "，退回阻塞读");
+                        poll = false;
+                    }
+                    else if (avail == 0)
+                    {
+                        double now = Clock.NowMs();
+                        if (now - lastBeat >= 5000.0)
+                        {
+                            lastBeat = now;
+                            Log.Write("stdin 等待中 已 " + (now / 1000.0).ToString("F0") + "s，管道内 0 字节");
+                        }
+                        Thread.Sleep(5);
+                        continue;
+                    }
+                    else
+                    {
+                        int want = avail > buf.Length ? buf.Length : (int)avail;
+                        try
+                        {
+                            n = s.Read(buf, 0, want);
+                        }
+                        catch (Exception e)
+                        {
+                            Log.Write("stdin 读取异常 " + e.GetType().Name + ": " + e.Message);
+                            break;
+                        }
+                        got = true;
+                    }
                 }
-                catch (Exception e)
+                if (!got)
                 {
-                    Log.Write("stdin 读取异常 " + e.GetType().Name + ": " + e.Message);
-                    break;
+                    try
+                    {
+                        n = s.Read(buf, 0, buf.Length);
+                    }
+                    catch (Exception e)
+                    {
+                        Log.Write("stdin 读取异常 " + e.GetType().Name + ": " + e.Message);
+                        break;
+                    }
                 }
                 if (n <= 0)
                 {

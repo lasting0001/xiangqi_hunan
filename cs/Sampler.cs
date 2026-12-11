@@ -44,7 +44,7 @@ namespace Hunan
     internal sealed class Sampler
     {
         public const string Name = "Hunan Sampler";
-        public const string Version = "2.0.4";
+        public const string Version = "2.0.5";
         public const string Author = "xiangqi_hunan";
 
         // 握手必须在 GUI 的超时窗口内回，所以重活全部丢到后台线程
@@ -315,6 +315,7 @@ namespace Hunan
                 t = Clock.NowMs();
                 StartEngine();
                 Log.Write("init 引擎 " + F0(Clock.NowMs() - t) + "ms");
+                Log.Write("stdio 拉完子进程复查 " + Stdio.Snapshot());
                 SyncEngineOptions();
 
                 // GUI 常常在 ucci 之后立刻发 ucinewgame（那会儿引擎还没起来），
@@ -609,31 +610,32 @@ namespace Hunan
         public void CmdUci(string proto)
         {
             lastProto = proto;
-            // 整块一次写出去：有些 GUI 发完 uci 只读一次管道，按行分十几次写它可能
-            // 只拿到头几行（尤其是消息模式管道，一次 ReadFile 只返回一条消息）。
-            List<string> block = new List<string>();
-            block.Add("id name " + Name + " " + Version);
-            block.Add("id author " + Author);
+            // 逐行写，别攒成一大块。Python 版就是每行一次 write+flush，同一个 GUI 一切正常；
+            // 我们 v2.0.3/2.0.4 把 16 行攒成 792 字节一次写出去，GUI 的读缓冲一旦小于这个长度
+            // 就会在行中间切断、留下半行残留，后面的 readyok 跟着错位——它日志里
+            // "收到 readyok" 打了但状态机不认，正是这个症状。
+            Stdio.Out("id name " + Name + " " + Version);
+            Stdio.Out("id author " + Author);
             for (int i = 0; i < OptionDefs.Length; i++)
             {
                 OptionDef d = OptionDefs[i];
                 if (d.Ranged)
                 {
-                    block.Add("option name " + d.Name + " type spin default " + d.Def
+                    Stdio.Out("option name " + d.Name + " type spin default " + d.Def
                               + " min " + d.Min + " max " + d.Max);
                 }
                 else
                 {
-                    block.Add("option name " + d.Name + " type " + d.Type + " default " + d.Def);
+                    Stdio.Out("option name " + d.Name + " type " + d.Type + " default " + d.Def);
                 }
             }
-            block.Add(proto == "uci" ? "uciok" : "ucciok");
-            Stdio.OutBlock(block.ToArray());
+            Stdio.Out(proto == "uci" ? "uciok" : "ucciok");
 
             double el = Clock.NowMs();
             handshakeMs = el;
-            Log.Write("握手 " + proto + " 回复于 " + F0(el) + "ms，整块 "
-                      + block.Count + " 行 / 累计写出 " + Stdio.OutBytes + " 字节（阈值 "
+            Log.Write("握手 " + proto + " 回复于 " + F0(el) + "ms，" + (OptionDefs.Length + 3)
+                      + " 行逐行写出 / 累计 " + Stdio.OutBytes + " 字节，行尾 "
+                      + (Stdio.Eol == "\n" ? "lf" : "crlf") + "（阈值 "
                       + HandshakeDeadlineMs + "ms）");
             if (el > HandshakeDeadlineMs)
             {

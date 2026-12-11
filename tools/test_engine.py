@@ -973,7 +973,7 @@ def t_stderr_quiet(cmd):
 
 
 def t_handshake_block(cmd):
-    """握手必须一次写完：有的 GUI 发完 uci 只读一次管道。"""
+    """握手逐行写出后，uciok / readyok 都要能被只按行读取的 GUI 收到。"""
     p, send, wait, close = _raw_session(cmd)
     try:
         send(b"uci\n")
@@ -983,7 +983,7 @@ def t_handshake_block(cmd):
         assert wait(b"readyok", 10) is not None
     finally:
         close()
-    return "握手整块写出，uciok/readyok 都能收到"
+    return "握手逐行写出，uciok/readyok 都能收到"
 
 
 def t_handshake_retry(cmd):
@@ -1416,7 +1416,7 @@ def main():
     run("硬上限兜底", t_watchdog, cmd)
     run("CRLF 行尾（棋软切行）", t_crlf_gui, cmd)
     run("stdin 带 BOM", t_bom_input, cmd)
-    run("握手整块写出", t_handshake_block, cmd)
+    run("握手逐行写出", t_handshake_block, cmd)
     run("握手静默重发", t_handshake_retry, cmd)
     run("静默补发 readyok", t_proactive_ready, cmd)
     run("默认 stderr 安静", t_stderr_quiet, cmd)

@@ -185,7 +185,8 @@ p       = softmax(logit)
 
 | 版本 | 内容 |
 |---|---|
-| **v2.0.4** | 治「GUI 收到 uciok 但 isready 送不进来」：拉 Duffish3 推迟到握手回复后 120 ms（避开 GUI 发首条命令的窗口）；静默 400 ms 主动补发 readyok；清掉协议管道的 HANDLE_FLAG_INHERIT，子进程不再继承；逐块记录 stdin 原始字节 |
+| **v2.0.5** | 治「GUI 说发了、我们收不到」的根：stdin 改成**自己 DuplicateHandle 复制一份**来读（.NET 的 Console 流是 ownsHandle=true，`Process.StandardInput` 又会在同一句柄上再建一个拥有型流，任一次终结都可能关掉管道 → GUI 写入报 ERROR_NO_DATA、写通道直接死掉）；握手改回**逐行写**（一次 792 字节会被小读缓冲切断、留下半行残留）；stdin 改 PeekNamedPipe 轮询并 5s 打心跳 |
+| v2.0.4 | 治「GUI 收到 uciok 但 isready 送不进来」：拉 Duffish3 推迟到握手回复后 120 ms（避开 GUI 发首条命令的窗口）；静默 400 ms 主动补发 readyok；清掉协议管道的 HANDLE_FLAG_INHERIT，子进程不再继承；逐块记录 stdin 原始字节 |
 | v2.0.3 | 诊断版：日志记录标准句柄类型（pipe/char）、父进程名、每次读到的原始字节；握手整块一次写出；stderr 默认静默（防 GUI 合并通道）；握手静默 2 s 自动换行尾重发；stdout 不是管道时自动改走 stderr |
 | v2.0.2 | 治「引擎未在预期时间内响应」的**真正原因**：协议流行尾改为 `\r\n`（Python 版是文本模式自动转 CRLF，C# 版裸流只写 `\n`，按 `#13#10` 切行的棋软一行都收不到）；stdin 剥 BOM/NUL，首行原始字节记 hex |
 | v2.0.1 | 治「引擎未在预期时间内响应」：握手路径零磁盘 I/O、`ucinewgame` 不再阻塞协议循环、`isready` 等待 0.9 s、单步硬上限 + 看门狗兜底 `bestmove`、补齐提前 15 ms、引擎超时 60 s→15 s |
@@ -193,7 +194,7 @@ p       = softmax(logit)
 
 | 分支 | 内容 |
 |---|---|
-| `main` | C# 实现（v2.0.4）+ 构建/验证工具 + 先验表数据 |
+| `main` | C# 实现（v2.0.5）+ 构建/验证工具 + 先验表数据 |
 | `python-runtime` | v1.5 的完整 Python 实现：运行时、离线拟合流程（`dataset/score/fit/policy/eval/selfplay`）、语料与实验数据 |
 
 Python 运行时已从 main 移除（`xq/` 只留 `board.py` 作为测试用的参考实现）。
