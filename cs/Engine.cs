@@ -10,6 +10,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Text;
 using System.Threading;
 
@@ -50,6 +51,7 @@ namespace Hunan
     internal sealed class Engine : IDisposable
     {
         private const string Eof = "\u0000EOF\u0000";
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
         public string Exe;
         public string Cwd;
@@ -63,6 +65,7 @@ namespace Hunan
         private Process proc;
         private BlockingCollection<string> queue;
         private Thread reader;
+        private Stream stdinRaw;
 
         public Engine(string exe, string cwd, int hashMb, int threads, int multipv, double timeout)
         {
@@ -105,6 +108,14 @@ namespace Hunan
             reader.IsBackground = true;
             reader.Name = "engine-reader";
             reader.Start();
+
+            // 关键：不能用 proc.StandardInput 直接写。
+            // 它内部按 Console.InputEncoding 建 StreamWriter，而控制台代码页为 65001
+            // 时该编码带 BOM，StreamWriter 会在第一行命令前写入 EF BB BF。
+            // Duffish3 收到 "\xEF\xBB\xBFuci" 会当成未知命令，于是永不回应 uciok
+            // —— 表现为初始化卡满 60 秒、每个会话都超时（GUI 里就是"引擎未响应"）。
+            // 这里改走裸流 + 无 BOM 的 UTF-8，彻底绕开代码页。
+            stdinRaw = proc.StandardInput.BaseStream;
 
             // stderr 必须有人读，否则管道写满会把引擎卡死（Python 版用 DEVNULL 达到同样效果）
             Thread errReader = new Thread(DrainStderr);
@@ -212,8 +223,9 @@ namespace Hunan
         private void Send(string cmd)
         {
             if (proc.HasExited) throw new EngineError("engine died");
-            proc.StandardInput.Write(cmd + "\n");
-            proc.StandardInput.Flush();
+            byte[] b = Utf8NoBom.GetBytes(cmd + "\n");
+            stdinRaw.Write(b, 0, b.Length);
+            stdinRaw.Flush();
         }
 
         private string ReadLine(double deadlineMs, int pollMs)

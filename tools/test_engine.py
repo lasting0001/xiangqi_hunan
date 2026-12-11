@@ -517,8 +517,17 @@ def t_bookfile_missing(e):
 
 
 def t_seed_reproducible(e):
+    """同一 Seed + 同一局面 → 同一着法。
+
+    每次先 ucinewgame 清引擎置换表：Duffish3 的 MultiPV 排序会受上一轮 TT 影响，
+    同一局面连续搜索给出的候选顺序并不稳定（实测 depth 3 下 h2e2 会在 3~5 名之间跳，
+    连 Python 版在 Temperature 10 下三次也会给出 h2e2/h2e2/b2e2）。
+    不清 TT 的话这个用例测的是引擎确定性，而不是随机种子。
+    """
     out = []
     for _ in range(3):
+        e.send("ucinewgame")
+        e.sync(10)
         e.send("setoption name Seed value 20261206")
         e.send("setoption name Temperature value 100")
         e.send("position startpos")

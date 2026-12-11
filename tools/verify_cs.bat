@@ -63,7 +63,7 @@ if errorlevel 1 (
 
 echo.
 echo === 3/3  protocol suite ===
-python tools\test_engine.py --exe dist_cs\HunanSampler.exe
+python -u tools\test_engine.py --exe dist_cs\HunanSampler.exe
 if errorlevel 1 (
   echo.
   echo [FAIL] protocol suite
