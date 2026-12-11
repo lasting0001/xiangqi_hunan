@@ -1,0 +1,3 @@
+# cmd.exe 只认 CRLF：bat/cmd 必须是 CRLF，否则整个文件会被当成一行解析
+*.bat text eol=crlf
+*.cmd text eol=crlf

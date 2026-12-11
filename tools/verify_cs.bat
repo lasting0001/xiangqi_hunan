@@ -29,7 +29,7 @@ echo ------------------------------------------------------------
 echo log    : %LOG%
 if "%RC%"=="0" (echo RESULT : OK) else (echo RESULT : FAIL exit=%RC%)
 echo.
-echo 窗口不会自动关闭。按任意键退出。
+echo Window will stay open. Press any key to exit.
 pause >nul
 endlocal & exit /b %RC%
 
