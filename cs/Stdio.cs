@@ -64,6 +64,9 @@ namespace Hunan
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetHandleInformation(IntPtr hObject, out uint lpdwFlags);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetHandleInformation(IntPtr hObject, uint dwMask, uint dwFlags);
+
         private static bool Verbose
         {
             get
@@ -105,11 +108,36 @@ namespace Hunan
 
             // 句柄体检：GUI 到底给了我们什么管子。pipe = 正常；char/console = 写进控制台
             // 屏幕了（GUI 永远收不到）；invalid = 没给。
+            // 协议管道不能被我们自己的子进程（Duffish3）继承。
+            // GUI 建管道时通常带 HANDLE_FLAG_INHERIT，而 Process.Start 是
+            // bInheritHandles=TRUE——子进程会把我们这根管子也一起继承过去。
+            // 实测现象：GUI 日志明确写了「发送就绪检查」，我们这边一个字节都没收到，
+            // 而它发出的时刻正好是我们在拉 Duffish3 的那几毫秒。先把继承位清掉。
+            ClearInherit(STD_INPUT_HANDLE, "in");
+            ClearInherit(STD_OUTPUT_HANDLE, "out");
+            ClearInherit(STD_ERROR_HANDLE, "err");
+
             Log.Write("stdio " + HandleInfo(STD_INPUT_HANDLE, "in") + " "
                       + HandleInfo(STD_OUTPUT_HANDLE, "out") + " "
                       + HandleInfo(STD_ERROR_HANDLE, "err")
                       + " verbose=" + (Verbose ? "1" : "0")
                       + " eol=" + (Eol == "\n" ? "lf" : "crlf"));
+        }
+
+        private static void ClearInherit(int which, string name)
+        {
+            try
+            {
+                IntPtr h = GetStdHandle(which);
+                if (h == IntPtr.Zero || h == new IntPtr(-1)) return;
+                if (!SetHandleInformation(h, 1 /*HANDLE_FLAG_INHERIT*/, 0))
+                {
+                    Log.Write("stdio " + name + " 取消继承失败 err=" + Marshal.GetLastWin32Error());
+                }
+            }
+            catch (Exception)
+            {
+            }
         }
 
         /// <summary>
@@ -162,7 +190,8 @@ namespace Hunan
                 uint mode;
                 bool console = GetConsoleMode(h, out mode);
                 uint flags;
-                bool inherit = GetHandleInformation(h, out flags);
+                bool ok = GetHandleInformation(h, out flags);
+                bool inherit = ok && (flags & 1u) != 0;   // HANDLE_FLAG_INHERIT = 1
                 return name + "=0x" + h.ToInt64().ToString("x") + "/" + ts
                        + (console ? "/console" : "") + (inherit ? "/inherit" : "/private");
             }
@@ -353,6 +382,12 @@ namespace Hunan
                     // 看这一行 hex 就知道（最多 64 字节）。
                     firstChunkLogged = true;
                     Log.Write("stdin 首个数据块 " + n + " 字节 hex=" + Hex(buf, n));
+                }
+                else
+                {
+                    // 后续每个数据块都记：排查"GUI 说发了、我们没收到"时，
+                    // 这条能证明字节到底有没有到进程里。
+                    Log.Write("stdin 收到 " + n + " 字节 hex=" + Hex(buf, n));
                 }
                 for (int i = 0; i < n; i++)
                 {

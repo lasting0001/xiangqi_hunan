@@ -296,11 +296,13 @@ Level 3 · Temperature 10 · Depth 12
 |---|---|---|
 | 完全没有 `>> uci`（或只有 session 头） | GUI 没把命令送进来，或进程被拦 | 检查杀软；确认 GUI 里填的是 exe 全路径 |
 | 有 `>> uci` 但没有 `<< uciok` | 握手超时 | 多为杀软拖住进程启动 |
-| 有 `>> uci` 和 `<< uciok`，之后一直没有 `>>` | **GUI 没解析到我们的回复**（最常见） | 看首行 `stdio … out=pipe/char`：不是 pipe 就说明 stdout 没接到 GUI；`握手后 2s 没收到任何命令` 会自动换行尾重发一次 |
+| 有 `>> uci` 和 `<< uciok`，之后一直没有 `>>` | **GUI 没把后续命令送进来**（最常见） | 看 `stdio … out=pipe` 和 `stdin 收到 … hex=`：如果连 `isready` 的字节都没有，就是 GUI 写丢了；v2.0.4 起会静默 400 ms 主动补发 `readyok` |
+| `握手后 400ms 无命令且已初始化 → 主动补发 readyok` | GUI 的 `isready` 没送进来，替它补了一发 | 正常恢复流程；若之后仍无 `>>`，把日志发我 |
+| `stdin 收到 N 字节 hex=` | GUI 实际写进来的原始字节（每个数据块都记） | 没有这一行 = 字节没到进程里 |
 | `stdio … out=char` | stdout 是控制台而不是管道 | v2.0.3 起会自动改走 stderr 管道；若仍是 char，说明 GUI 没重定向输出，无法通信 |
 | `stdio … err=pipe` 且 `out` 不是 pipe | GUI 只接了 stderr | 已自动切换，日志会有 `stdout 不是管道，改用 stderr 管道输出协议` |
 | `握手后 2s 没收到任何命令 … 握手重发：行尾切换为 lf` | 首轮行尾没被认，已自动换一种重发 | 若之后开始有 `>>`，说明该 GUI 只认 LF，可固定 `HUNAN_EOL=lf` |
-| `stdin 首个数据块 … hex=` | GUI 实际发来的原始字节 | `75 63 69 0a` = `uci\n`（UCI）；`75 63 63 69` = `ucci`；出现 `efbbbf` 是 BOM；出现 `00` 夹字节是 UTF-16 |
+| `stdin 首个数据块 … hex=` / `stdin 收到 … hex=` | GUI 实际发来的原始字节 | `75 63 69 0a` = `uci\n`（UCI）；`75 63 63 69` = `ucci`；出现 `efbbbf` 是 BOM；出现 `00` 夹字节是 UTF-16 |
 | `parent=xxx.exe (pid N)` | 调用我们的棋软进程 | 直接定位是哪个 GUI |
 | 出现 `慢命令 xxx 用时 N ms` | 这条命令把协议循环堵住了 | 只有初始化后补发 `ucinewgame`、引擎重启会短暂出现；持续出现就是异常 |
 | 出现 `watchdog: gen=N 超过硬上限` | 单步没在上限内算完 | 这一步棋偏弱但合法；降低 `Depth` 或检查机器负载 |

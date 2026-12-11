@@ -1037,6 +1037,24 @@ def t_handshake_retry(cmd):
     return "静默 2s 自动换行尾重发（CRLF -> LF）"
 
 
+def t_proactive_ready(cmd):
+    """GUI 发了 uci、isready 却丢了：必须主动补一发 readyok。
+
+    实测揭棋连线界面 V3.6.5：它日志里写「收到 uciok，发送就绪检查」，我们这边
+    一个字节都没收到（它写出的时刻正好是我们在拉 Duffish3 那几毫秒），
+    然后它等 readyok 3 秒判超时。这里模拟"只发 uci、之后静默"。
+    """
+    p, send, wait, close = _raw_session(cmd)
+    try:
+        send(b"uci\n")
+        assert wait(b"uciok", 10) is not None, "收不到 uciok"
+        r = wait(b"readyok", 4.0)
+        assert r is not None, "握手后静默没有主动补 readyok"
+    finally:
+        close()
+    return "握手后静默 400ms 自动补发 readyok"
+
+
 def t_handshake_latency(cmd):
     """握手必须秒回：不能等「载先验表 + 拉引擎 + 加载 NNUE」做完才回 ucciok。"""
     e = EngineProc(list(cmd))
@@ -1400,6 +1418,7 @@ def main():
     run("stdin 带 BOM", t_bom_input, cmd)
     run("握手整块写出", t_handshake_block, cmd)
     run("握手静默重发", t_handshake_retry, cmd)
+    run("静默补发 readyok", t_proactive_ready, cmd)
     run("默认 stderr 安静", t_stderr_quiet, cmd)
     run("先 isready 再握手", t_isready_first, cmd)
     run("日志落盘", t_log_file, cmd)

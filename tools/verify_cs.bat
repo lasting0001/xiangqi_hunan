@@ -3,7 +3,7 @@ rem ============================================================================
 rem  One-shot verification for the C# build.
 rem    1) compile with the in-box .NET Framework compiler
 rem    2) golden-data self test (Zobrist / legal moves / prior table)
-rem    3) full UCI-UCCI protocol suite (59 items)
+rem    3) full UCI-UCCI protocol suite (60 items)
 rem
 rem  Usage:  tools\verify_cs.bat
 rem  Exit code 0 means everything passed.

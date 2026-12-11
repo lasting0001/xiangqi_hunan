@@ -44,7 +44,7 @@ namespace Hunan
     internal sealed class Sampler
     {
         public const string Name = "Hunan Sampler";
-        public const string Version = "2.0.3";
+        public const string Version = "2.0.4";
         public const string Author = "xiangqi_hunan";
 
         // 握手必须在 GUI 的超时窗口内回，所以重活全部丢到后台线程
@@ -146,6 +146,7 @@ namespace Hunan
         private string lastCmd;
         private string lastProto = "uci";
         private bool handshakeRetried;
+        private bool proactiveReadySent;
 
         public Sampler()
         {
@@ -197,6 +198,18 @@ namespace Hunan
                 if (hs <= 0) continue;
                 if (lastCmdMs > hs) continue;
                 double idle = Clock.NowMs() - hs;
+
+                // 主动补一发 readyok：GUI 发完 uci 后如果 isready 没能送进我们的 stdin
+                // （实测揭棋连线界面就是这种情况：它日志说发了，我们一个字节没收到），
+                // 它会一直等 readyok 直到判超时。这里等 400ms 仍无命令就替它补上。
+                if (!proactiveReadySent && idle >= 400.0 && Ready.IsSet)
+                {
+                    proactiveReadySent = true;
+                    Log.Write("握手后 400ms 无命令且已初始化 → 主动补发 readyok"
+                              + "（GUI 的 isready 可能没送进来）");
+                    Stdio.Out("readyok");
+                }
+
                 if (!warned3 && idle >= 2000.0)
                 {
                     warned3 = true;
@@ -285,6 +298,20 @@ namespace Hunan
                 t = Clock.NowMs();
                 LoadBook("auto");
                 Log.Write("init 先验表 " + F0(Clock.NowMs() - t) + "ms（" + Prior.States + " 局面）");
+
+                // 关键：等 GUI 把"握手后的第一条命令"发进来，再拉 Duffish3。
+                // 实测揭棋连线界面 V3.6.5：它收到 uciok 后 ~2ms 就写 isready，而
+                // 那几毫秒我们正在 CreateProcess + 加载 NNUE——它写出的命令会丢，
+                // 我们一个字节都收不到，它等 readyok 3 秒后判「未在预期时间内响应」。
+                // 先让协议安静 120ms 再起子进程，把这个窗口让开。
+                double tw = Clock.NowMs();
+                while (Clock.NowMs() - tw < 2000.0)
+                {
+                    if (handshakeMs > 0 || lastCmdMs > 0) break;
+                    Thread.Sleep(5);
+                }
+                Thread.Sleep(120);
+
                 t = Clock.NowMs();
                 StartEngine();
                 Log.Write("init 引擎 " + F0(Clock.NowMs() - t) + "ms");
